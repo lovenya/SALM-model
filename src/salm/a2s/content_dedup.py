@@ -1,37 +1,7 @@
-"""
-Run-length codec for content code sequences: 256 frame-level codes <-> (tokens, durations).
+"""Run-length codec: frame-level content codes <-> (tokens, durations).
 
-WHY. The ContentLM works -- it generates per-scene, syntactically real speech from ambient
-audio alone (jobs 436344/438059). Its remaining failure is sentence-level coherence: short
-utterances come out clean, long ones fragment after ~3-5 words. The cause is that it plans
-over 256 tokens at 25 fps, one 40 ms acoustic state at a time, and holds a plan for ~30 of
-them. Both alternative explanations are eliminated by measurement -- more epochs (438059,
-flat epoch ladder) and regularization/capacity (438062, scene_gap invariant at +0.021 across
-seven configs).
-
-WHAT THIS BUYS, MEASURED BEFORE BUILDING. Exact run-length encoding of the training split:
-
-    K= 512:  256 -> 128.2 tokens  (2.00x)   mean run 2.00 frames
-    K=1024:  256 -> 141.4 tokens  (1.81x)   mean run 1.81 frames
-    K=2048:  256 -> 151.2 tokens  (1.69x)   mean run 1.69 frames
-
-That is ~2x, NOT the 3-5x initially assumed -- 45% of consecutive frame pairs are identical
-and the differing ones sit at cosine ~0.79, so they are genuinely distinct centroids rather
-than jitter. Optional near-neighbour merging reaches ~2.8x and then saturates (cosine
-threshold 0.98 -> 0.90 moves 101 -> 91 tokens), so no threshold unlocks a larger collapse.
-
-Stated plainly so nobody over-reads this module: halving the sequence length is a real
-improvement to the planning horizon and is not expected to be sufficient on its own. The
-deeper issue is that ONE codebook cannot be both acoustically faithful (K=256 already renders
-muffled) and linguistically coarse (K=2048 still dedups to 151 tokens). Fixing that properly
-needs a two-level semantic/acoustic hierarchy, which is the designated follow-up.
-
-LOSSLESS BY DEFAULT. With `merge_cosine=0.0` this codec is exactly invertible: expanding
-(tokens, durations) reproduces the original 256 codes bit-for-bit, so the representation
-change cannot itself degrade anything and needs no intelligibility gate. Near-neighbour
-merging (`merge_cosine > 0`) IS lossy -- it substitutes a nearby centroid for a frame -- so
-it must be gated the same way quantization was, by generating from merged ORACLE content and
-scoring the audio, before any predictor is trained on it.
+Exact encoding preserves every frame, including runs split at ``max_run``. Optional
+cosine merging is lossy: absorbed frames take the opening code of their run.
 """
 
 from __future__ import annotations
@@ -46,20 +16,15 @@ def dedup_sequence(
     merge_cosine: float = 0.0,
     max_run: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """
-    One utterance: (T,) frame codes -> (tokens, durations), both 1-D, summing to T.
+    """One utterance: (T,) codes -> 1-D tokens and durations summing to T.
 
     `merge_cosine` > 0 also absorbs a frame into the current run when its centroid is within
     that cosine of the RUN'S OPENING centroid -- the opener, not the previous frame, so a run
     cannot drift arbitrarily far through a chain of individually-close steps. Requires
     `codebook_unit`, the L2-normalised codebook.
 
-    `max_run` SPLITS a longer run into several tokens of the same code rather than clamping
-    its duration. This matters: the duration head needs a bounded vocabulary (measured run
-    lengths are median 1 and mean ~1.8 but reach ~160 frames on silence, and a head over 160
-    classes would be almost entirely dead), yet clamping a 163-frame run to 32 would silently
-    discard 131 frames and break the round-trip property this codec is built on. Splitting
-    keeps `expand_sequence` exact while bounding every duration to <= max_run.
+    `max_run` splits long runs into repeated tokens, bounding the duration vocabulary
+    without dropping frames. With merging disabled, `expand_sequence` is an exact inverse.
     """
     codes = np.asarray(codes).ravel()
     if codes.size == 0:
@@ -73,24 +38,16 @@ def dedup_sequence(
     tokens = [int(codes[0])]
     durations = [1]
 
-    def _extend(code: int) -> None:
-        """Grow the current run, opening a new token of the same code at the max_run bound."""
-        if max_run is not None and durations[-1] >= max_run:
-            tokens.append(code)
-            durations.append(1)
-        else:
-            durations[-1] += 1
-
     for x in codes[1:]:
         x = int(x)
         cur = tokens[-1]
-        if x == cur:
-            _extend(cur)
-            continue
-        if merge_cosine > 0.0:
-            if float(codebook_unit[cur] @ codebook_unit[x]) >= merge_cosine:
-                # Absorbed into the run, so it keeps the RUN'S code, not its own.
-                _extend(cur)
+        if x == cur or (
+            merge_cosine > 0.0 and float(codebook_unit[cur] @ codebook_unit[x]) >= merge_cosine
+        ):
+            if max_run is not None and durations[-1] >= max_run:
+                x = cur
+            else:
+                durations[-1] += 1
                 continue
         tokens.append(x)
         durations.append(1)

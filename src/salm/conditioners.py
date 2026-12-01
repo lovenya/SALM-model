@@ -1,33 +1,12 @@
-"""
-Conditioners: frozen encoder features -> one L2-normalized vector for AudioLDM.
+"""Pool frozen encoder features into an L2-normalized AudioLDM condition.
 
-Terminology (previously inconsistent -- "mapper", "xformer" and "conditioner" all referred
-to this): a **conditioner** turns the frozen encoder's frame sequence into the single vector
-that tells AudioLDM's U-Net *what* to generate, as distinct from the latent being generated.
-`conditioner` is the term used everywhere now; `mapper` is kept only as a deprecated alias so
-older checkpoints and configs still load.
+All variants map (B, T, D_in) to (B, output_dim), with True marking real frames
+in the optional mask. Subclasses implement `encode`; BaseConditioner supplies
+normalization, a learned null condition, and classifier-free condition dropout.
 
-Its whole job is (B, T, D_in) -> (B, 512): pool over time, project to width. Everything below
-is a different answer to "how much machinery does that pooling and projection need?", which
-is an open question -- Whisper has already contextualised the sequence, so extra temporal
-modelling here may be redundant, and 32M from-scratch params on 15k pairs is a lot for what
-is essentially a projection.
-
-The ladder, simple -> complex. Each rung changes ONE thing so a difference is attributable:
-
-  L0 mean_linear   masked mean-pool + one linear      0.66M   is a linear probe enough?
-  L1 attn_mlp      attention-pool + MLP               7.09M   does learned pooling help?
-  L2 xformer       transformer + attention-pool      32.28M   does temporal modelling help?
-  L3 qformer       k learned queries + MLP           18.63M   is one pooled vector the limit?
-
-Note the ladder is ordered by conceptual complexity, not parameter count: qformer has fewer
-params than xformer because xformer's two 4096-wide transformer FFNs dominate.
-
-Shared contract, so the trainer never needs to know which rung is in use:
-    forward(features, mask) -> (B, output_dim), L2-normalized
-    null_condition(batch, device)      the unconditional vector for CFG
-    apply_cfg_dropout(cond, p)         AudioLDM's condition dropout
-Subclasses implement `encode()` and inherit normalization, the null embedding and dropout.
+Variants: masked mean + linear, attention pooling + MLP, temporal transformer +
+attention pooling, and learned-query pooling. Legacy mapper names remain aliases
+for compatibility with earlier checkpoints and configurations.
 """
 
 from __future__ import annotations
@@ -110,13 +89,7 @@ class BaseConditioner(nn.Module):
 
 
 def _masked_mean(features: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
-    """
-    Mean over real frames only.
-
-    Masking matters more than it looks: Whisper emits a fixed 1500 frames for its 30 s
-    window while TTAS speech averages 4.9 s (~245 real frames), so an unmasked mean would
-    dilute the utterance with ~84% silence.
-    """
+    """Average real frames, excluding the encoder's fixed-window padding."""
     if mask is None:
         return features.mean(dim=1)
     m = mask.unsqueeze(-1).to(features.dtype)
@@ -203,14 +176,7 @@ class XFormerConditioner(BaseConditioner):
         )
 
     def encode_sequence(self, features: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
-        """
-        The PRE-POOL per-frame representation, (B, T, hidden_dim).
-
-        `encode` computes this and then discards it in `self.pool`, purely because
-        AudioLDM's class_labels slot wants a single vector. A2S's content channel wants a
-        SEQUENCE (see salm/a2s/conditioner_sequence.py), so it is exposed here rather than
-        recomputed -- same weights, same forward, one shared computation.
-        """
+        """Return (B, T, hidden_dim) before pooling, also used by A2S sequence heads."""
         x = self.in_proj(features)
         src_key_padding_mask = None if mask is None else ~mask
         for block in self.blocks:
@@ -222,13 +188,7 @@ class XFormerConditioner(BaseConditioner):
 
 
 class QueryPoolMapper(BaseConditioner):
-    """
-    L3: k learned query tokens cross-attend to the frames, then are concatenated.
-
-    Probes whether single-vector pooling is the limiting factor: multiple queries can each
-    specialise (scene, action, intensity) before the final projection, while still fitting
-    AudioLDM's single-vector conditioning interface.
-    """
+    """L3: concatenate k learned queries after cross-attention to the input frames."""
 
     def __init__(
         self,

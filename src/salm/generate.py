@@ -1,28 +1,13 @@
-"""
-Generate ambient audio, in any of the three rungs.
+"""Generate ambient audio or speech from trained SALM checkpoints.
 
-Modes:
-  rung0  text  -> audio.  Conditions on the CLAP TEXT embedding of the dataset's
-                  `audio_cap`. No training involved. This is the ceiling: how well can
-                  AudioLDM render TTAS-like scenes when handed a perfect description?
-  rung1  speech-> audio via CLAP AUDIO embedding of the speech, straight into frozen
-                  AudioLDM. The control. Expect generic output, because CLAP encodes
-                  "someone is speaking", not what they said -- confirming that is a
-                  result, and it is what motivates the conditioner.
-  s2a    speech-> audio via a trained checkpoint (frozen encoder -> conditioner -> U-Net).
-  a2s    audio -> speech, the reverse direction. Same path, conditioned on the AMBIENT clip
-         through the frozen CLAP tower. A checkpoint trained on cached features ('clapseq')
-         has its arch remapped to the live tower here; see load_s2a_checkpoint.
-                  The actual model.
+Use --direction s2a, or --direction a2s --model flat|hierarchical. Checkpoint metadata
+selects the architecture; requested model types must match the saved weights.
 
-All three share the same sampler, so differences come only from the conditioning vector.
-We pass `prompt_embeds` directly to AudioLDMPipeline, which skips its text encoder --
-verified against pipeline_audioldm.py, where the U-Net receives the vector as
-`class_labels` with `encoder_hidden_states=None`.
-
-Usage:
-    python -m salm.generate --mode rung0 --split val --num-samples 8 --out-dir <dir>
-    python -m salm.generate --mode s2a --checkpoint <ckpt.pt> --split val --num-samples 8 --out-dir <dir>
+Control modes retain the same sampler: rung0 uses reference captions, rung1 uses
+CLAP speech embeddings, and b0 uses the trained conditioner's null embedding.
+A2S content controls distinguish predicted, oracle, retrieved, shuffled, and zero
+trajectories. Global conditions enter AudioLDM as class_labels; content-enabled
+checkpoints also restore their sequence adapter or concatenation projector.
 """
 
 from __future__ import annotations
@@ -44,6 +29,11 @@ sys.path.insert(0, str(REPO_ROOT))
 from configs import paths as project_paths  # noqa: E402
 from salm.data.frontend import AUDIOLDM_CLIP_SECONDS, AUDIOLDM_SR, load_waveform_mono_16k  # noqa: E402
 from salm.data.manifest import load_manifest  # noqa: E402
+from salm.inference_options import (  # noqa: E402
+    resolve_selection,
+    validate_checkpoint_direction,
+    validate_planner_selection,
+)
 
 
 def log(msg: str) -> None:
@@ -124,18 +114,8 @@ class ClapAudioEncoder:
         return F.normalize(feats, dim=-1)
 
 
-def _derangement(n: int, seed: int) -> "np.ndarray":
-    """
-    A permutation of 0..n-1 with NO fixed points, for n >= 2.
-
-    A plain randperm can return the identity, which makes a "shuffle" lane silently a no-op. That is
-    the worst possible failure for an ablation: the lane would report full performance and be read as
-    "order does not matter" when in fact nothing was scrambled. Caught exactly this with 1 s segments
-    on a 3.75 s clip (3 chunks, seed 1234 drew the identity). A random n-cycle is deranged by
-    construction and is still a valid permutation.
-    """
-    import numpy as np
-
+def _derangement(n: int, seed: int) -> np.ndarray:
+    """Seeded random n-cycle; no segment stays in place when n >= 2."""
     rng = np.random.default_rng(seed)
     order = rng.permutation(n)
     perm = np.empty(n, dtype=np.int64)
@@ -144,74 +124,33 @@ def _derangement(n: int, seed: int) -> "np.ndarray":
 
 
 def degrade_speech(wav: np.ndarray, mode: str, seed: int) -> np.ndarray:
-    """
-    Destroy a chosen property of the speech while preserving the others.
+    """Apply a length-preserving speech control to a 16-kHz waveform.
 
-    THE ABLATION THIS EXISTS FOR. The paper's central claim is that the model infers an *implied*
-    scene from what was SAID -- "you almost hit me, slow down" has no sound-event noun in it, so the
-    mapping requires a linguistic inference step. Nothing we currently measure supports that claim.
-    Our model could equally be reading speaker identity, recording channel, background leakage, or
-    prosodic energy. Every metric we have would look identical.
-
-    Each mode removes one candidate explanation:
-
-      reverse   Time-reverses the waveform. Destroys ALL linguistic content (phonemes run backwards
-                and are not words) while preserving the long-term spectrum, the speaker's voice
-                timbre, the channel, and the energy distribution almost exactly. This is the
-                cleanest single control: if performance survives reversal, the model is not using
-                language at all.
-      shuffle   Chops into 250 ms segments and permutes them. Word identities largely survive at
-                this scale but order and syntax do not. Separates "bag of words is enough" from
-                "the model needs the sentence".
-      lowpass   4th-order Butterworth at 400 Hz. Removes the formant/consonant detail that carries
-                phonetic identity while keeping F0, rhythm and the energy envelope -- i.e. prosody
-                without words. If performance survives this, prosody is doing the work.
-      noise     Replaces speech with Gaussian noise matched to its per-clip RMS. Keeps only the
-                energy level. A near-total destruction control that should land at the
-                unconditional floor; it verifies the pipeline responds to the input at all.
-
-    All modes preserve LENGTH exactly, so the encoder's valid-frame mask is unchanged and cannot
-    itself explain a difference.
+    Reverse changes global order and phonetic structure. Shuffle permutes complete
+    250/500-ms segments while retaining the tail; local_reverse reverses each 250-ms
+    segment in place. Lowpass keeps frequencies below 400 Hz; noise matches clip RMS.
+    These controls test sensitivity to input information, not linguistic reasoning alone.
     """
     if mode == "none":
         return wav
     if mode == "reverse":
         return wav[::-1].copy()
-    if mode == "shuffle":
-        seg = 4000                       # 250 ms at 16 kHz
+    if mode in {"shuffle", "shuffle_500ms"}:
+        seg = 4000 if mode == "shuffle" else 8000
         n_full = (len(wav) // seg) * seg
         if n_full < 2 * seg:
-            return wav                   # too short to shuffle meaningfully; leave it alone
+            return wav
         segs = wav[:n_full].reshape(-1, seg)
-        return np.concatenate([segs[_derangement(len(segs), seed)].reshape(-1),
-                               wav[n_full:]]).astype(np.float32)
+        return np.concatenate([
+            segs[_derangement(len(segs), seed)].reshape(-1), wav[n_full:]
+        ]).astype(np.float32)
     if mode == "local_reverse":
-        # Reverse WITHIN each 250 ms window but keep the windows in order. Destroys local phonetic
-        # identity while preserving global temporal order, the envelope, and the spectrum. This is
-        # the complement of `shuffle` (which preserves local content and destroys order), and the
-        # pair forms a 2x2 that separates the two factors `reverse` destroys together:
-        #     none           local content OK,   order OK    -> 100%
-        #     shuffle        local content OK,   order GONE  ->  38%
-        #     local_reverse  local content GONE, order OK    ->    ?
-        #     reverse        local content GONE, order GONE  ->  -2%
         seg = 4000
         n_full = (len(wav) // seg) * seg
         if n_full < seg:
             return wav[::-1].copy()
         out = wav[:n_full].reshape(-1, seg)[:, ::-1].reshape(-1)
         return np.concatenate([out, wav[n_full:][::-1]]).astype(np.float32)
-    if mode == "shuffle_500ms":
-        # Coarser than 250 ms so a short word is more likely to survive intact, but still fine enough
-        # to give ~9 chunks at our 4.63 s mean duration. A 1 s variant was tried and DISCARDED: at
-        # these durations it yields only 3-4 chunks, too few to scramble order meaningfully, and it
-        # silently returned the input unchanged on the first clip tested.
-        seg = 8000
-        n_full = (len(wav) // seg) * seg
-        if n_full < 2 * seg:
-            return wav
-        segs = wav[:n_full].reshape(-1, seg)
-        return np.concatenate([segs[_derangement(len(segs), seed)].reshape(-1),
-                               wav[n_full:]]).astype(np.float32)
     if mode == "lowpass":
         from scipy.signal import butter, filtfilt
         b, a = butter(4, 400.0 / (AUDIOLDM_SR / 2), btype="low")
@@ -224,18 +163,9 @@ def degrade_speech(wav: np.ndarray, mode: str, seed: int) -> np.ndarray:
 
 
 def load_trained_unet(pipe, payload: dict, dtype: torch.dtype) -> bool:
-    """
-    Load the finetuned U-Net weights from a checkpoint into the pipeline.
+    """Restore fine-tuned U-Net weights, returning False if the checkpoint has none.
 
-    This existed only as a claim in a docstring until 2026-08-12: `load_s2a_checkpoint` restored
-    the conditioner and never touched `pipe.unet`, so EVERY s2a sample generated before that date
-    used the pristine pretrained AudioLDM U-Net. Since our runs train the U-Net too
-    (`freeze_unet=False`, `lr_unet=1e-5`), those samples did not represent the trained model at all.
-
-    Snapshot checkpoints store weights in fp16, so cast to float before loading and then return the
-    module to the pipeline's dtype.
-
-    Returns True if weights were loaded, False if the checkpoint had none.
+    Snapshot weights are cast to float for loading, then restored to the pipeline dtype.
     """
     if "unet" not in payload:
         log("    checkpoint contains NO unet weights (freeze_unet was true?) -- "
@@ -254,20 +184,17 @@ def load_trained_unet(pipe, payload: dict, dtype: torch.dtype) -> bool:
     return True
 
 
-def load_s2a_checkpoint(checkpoint: Path, device: str):
-    """
-    Restore the trained conditioner. The U-Net is loaded separately by `load_trained_unet`,
-    because the pipeline must exist first.
+def load_s2a_checkpoint(checkpoint: Path, device: str, direction: str | None = None):
+    """Restore the saved encoder/conditioner architecture and return checkpoint metadata.
 
-    The architecture is rebuilt through the registry using the `arch` recorded in the
-    checkpoint's own config, so any rung of the ladder loads without this function knowing
-    which conditioner was used. An earlier version hardcoded the transformer conditioner and
-    would silently fail to load an L0/L1/L3 checkpoint.
+    The pipeline's U-Net is restored separately by `load_trained_unet`.
     """
     from salm.architectures import build as build_arch
 
     payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
     cfg = payload["config"]
+    if direction is not None:
+        validate_checkpoint_direction(cfg, direction)
     arch = cfg.get("arch", "s2a_audioldm_whisper_xformer")
     # A2S trains on PRECOMPUTED CLAP features ('clapseq'), whose encoder is a stand-in that
     # refuses to encode. Generation has no cache to read from, so swap in the live CLAP tower.
@@ -298,11 +225,16 @@ def load_s2a_checkpoint(checkpoint: Path, device: str):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", required=True,
-                    choices=["rung0", "rung1", "s2a", "a2s", "b0"])
+    ap.add_argument("--mode", default=None,
+                    choices=["rung0", "rung1", "s2a", "a2s", "b0"],
+                    help="generation mode; defaults to --direction for a trained model")
     ap.add_argument("--checkpoint", default=None,
                     help="required for --mode s2a and --mode b0 (b0 needs the learned null)")
-    ap.add_argument("--direction", default="s2a", choices=["s2a", "a2s"])
+    ap.add_argument("--direction", default=None, choices=["s2a", "a2s"],
+                    help="model direction; inferred from --mode when omitted")
+    ap.add_argument("--model", default=None, choices=["flat", "hierarchical"],
+                    help="A2S planner variant; checked against checkpoint metadata. "
+                         "Selects --content-source codebook_lm; omit to infer the variant")
     ap.add_argument("--split", default="val", choices=["train", "val", "test"])
     ap.add_argument("--num-samples", type=int, default=8, help="-1 for the whole split")
     ap.add_argument("--start-index", type=int, default=0)
@@ -367,10 +299,9 @@ def main() -> int:
                          "from scripts/a2s/train_content_lm.py. It carries its own codebook, "
                          "so --content-codebook is not needed alongside it")
     ap.add_argument("--content-lm-temperature", type=float, default=1.0,
-                    help="codebook_lm sampling temperature. 1.0 = the trained distribution. "
-                         "Lower commits harder (toward argmax, i.e. back toward the mean "
-                         "collapse this design exists to avoid); higher is more diverse and "
-                         "less coherent. THE knob worth sweeping first")
+                    help="codebook_lm sampling temperature: 1.0 leaves logits unscaled; "
+                         "lower values sharpen and higher values flatten the distribution. "
+                         "Use --content-lm-top-k 1 for greedy decoding")
     ap.add_argument("--content-lm-dur-temperature", type=float, default=0.0,
                     help="run-length checkpoints only: separate temperature for the DURATION "
                          "head (0 = use --content-lm-temperature). Separable because duration "
@@ -379,13 +310,9 @@ def main() -> int:
     ap.add_argument("--content-lm-max-frames", type=int, default=0,
                     help="Stop the content LM after this many frames instead of filling all "
                          "256; the remainder is padded by holding the last code, exactly what "
-                         "the renderer already sees when a sequence ends early. 0 = no cap.\n"
-                         "WHY: speech occupies a median 111 of 256 frames, and the flat model "
-                         "over-talks -- 17.6 words against a human reference of 13.3, with 42% "
-                         "of utterances running past 1.5x their reference. The best result on "
-                         "record (hier stride-12) wins for exactly one measured reason: it "
-                         "stops earlier (11.1 words). This tests whether the length alone "
-                         "reproduces that, with no retraining and no hierarchy.")
+                         "the renderer already sees when a sequence ends early. 0 = no cap. "
+                         "This caps decoding; it does not train the model to finish an "
+                         "utterance earlier.")
     ap.add_argument("--content-lm-cfg", type=float, default=1.0,
                     help="Classifier-free guidance scale for the content LM's code head. "
                          "1.0 = unguided (identical to before). >1 extrapolates away from what "
@@ -416,6 +343,13 @@ def main() -> int:
                          "is the retrieval database of ambient scenes to match against")
     args = ap.parse_args()
 
+    try:
+        args.mode, args.direction, args.content_source = resolve_selection(
+            args.mode, args.direction, args.model, args.content_source
+        )
+    except ValueError as exc:
+        ap.error(str(exc))
+
     if args.use_content_xattn and args.content_source == "none":
         args.content_source = "retrieval"
         log("WARNING: --use-content-xattn is deprecated; using --content-source retrieval")
@@ -437,6 +371,8 @@ def main() -> int:
         if args.content_source == "predicted" and not args.content_predictor_checkpoint:
             log("ERROR: --content-source predicted requires --content-predictor-checkpoint")
             return 1
+        if args.content_source == "codebook_lm" and not args.content_lm_checkpoint:
+            ap.error("--content-source codebook_lm requires --content-lm-checkpoint")
 
     out_dir = Path(args.out_dir)
     (out_dir / "audio").mkdir(parents=True, exist_ok=True)
@@ -537,7 +473,9 @@ def main() -> int:
     lm_is_hier = False
     if args.mode in ("s2a", "a2s", "b0"):
         log("Loading trained checkpoint ...")
-        encoder, conditioner, payload = load_s2a_checkpoint(Path(args.checkpoint), args.device)
+        encoder, conditioner, payload = load_s2a_checkpoint(
+            Path(args.checkpoint), args.device, direction=args.direction
+        )
         checkpoint_epoch = payload.get("epoch")
 
         # A content-CONCAT checkpoint has a 16-channel conv_in. That is a property of the
@@ -626,6 +564,7 @@ def main() -> int:
                 lm_payload = torch.load(
                     args.content_lm_checkpoint, map_location=args.device, weights_only=False
                 )
+                validate_planner_selection(lm_payload, args.model)
                 if int(lm_payload["num_codes"]) != int(lm_payload["codes"].shape[0]):
                     raise SystemExit("ContentLM checkpoint's codebook size disagrees with itself")
 
@@ -762,8 +701,6 @@ def main() -> int:
 
                 extra = int(payload.get("content_concat_channels", 8))
                 pmode = str(payload.get("content_concat_mode", "broadcast"))
-                n_freq = int(pipe.unet.config.sample_size) if hasattr(
-                    pipe.unet.config, "sample_size") else 16
                 # The latent's frequency extent, taken from the projector's own saved shape
                 # rather than guessed: out_features is extra*n_freq in "full" mode and
                 # extra in "broadcast" mode.
@@ -962,8 +899,8 @@ def main() -> int:
                     # opened and no training row is looked up. The LM samples a code
                     # sequence from P(codes | scene), and dequantizing gives content that is
                     # on-manifold by construction (every frame is a real codebook entry).
-                    # Sampling, not argmax: argmax would walk straight back into the
-                    # conditional mean this whole design exists to escape.
+                    # Decoding selects discrete codes. top_k=1 is greedy; otherwise the
+                    # configured temperature and truncation options control sampling.
                     if lm_is_dedup:
                         # RUN-LENGTH variant: sample (code, duration) pairs, then expand back
                         # onto the 256-frame grid the concat channel requires. The expansion

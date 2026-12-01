@@ -175,6 +175,8 @@ def main() -> int:
     ap.add_argument("--max-minutes", type=float, default=0.0,
                     help="stop cleanly after this much wall clock (0 = no limit). Epoch\n                         time for this model was not measurable before the first run, so\n                         this exists to truncate gracefully with checkpoints written\n                         rather than be SIGKILLed mid-save at the Slurm limit.")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--cache-only", action="store_true",
+                    help="build/reuse train+val frame-code caches, then exit before training")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -183,8 +185,6 @@ def main() -> int:
         args.ctc_checkpoint
         or project_paths.OUTPUTS_ROOT / "ctc_probe/ctc_probe_v1/checkpoints/checkpoint_best.pt"
     )
-    run_dir = project_paths.OUTPUTS_ROOT / "content_lm" / args.run_name
-    (run_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
     cache_root = project_paths.OUTPUTS_ROOT / "content_codes"
 
     for f in (codebook, ctc_ckpt):
@@ -222,6 +222,13 @@ def main() -> int:
                 split, codebook, book, ctc, mel, args.device,
                 args.encode_batch_size, path,
             )
+
+    if args.cache_only:
+        log("frame-code caches ready; --cache-only requested, skipping training")
+        return 0
+
+    run_dir = project_paths.OUTPUTS_ROOT / "content_lm" / args.run_name
+    (run_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
 
     # ---------------------------------------------------------------- ambient
     amb = {}

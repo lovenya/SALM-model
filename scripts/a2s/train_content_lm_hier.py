@@ -1,20 +1,12 @@
 #!/usr/bin/env python
-"""
-Train ContentLMHier: coarse-to-fine over run-length content tokens.
+"""Train a coarse-to-fine planner over run-length content tokens.
 
-Reuses the dedup trainer's data loading so the caches, splits and row alignment are identical
-and a comparison against `dedup_k*` is like-for-like.
-
-The pre-registered claim is ORDERED, which is stronger than a single arm: the coarse pass helps
-only if it fits inside the model's ~20-token plan horizon, so stride 8 (19.1 coarse tokens) and
-stride 12 (12.9) should beat stride 6 (25.4, does not fit). If all three behave alike, the
-horizon story is wrong and the mechanism is something else.
+Shares cache loading and atomic checkpoint writes with the flat planner trainer.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 import time
 from pathlib import Path
@@ -30,7 +22,12 @@ sys.path.insert(0, str(REPO_ROOT / "scripts" / "a2s"))
 
 from configs import paths as project_paths  # noqa: E402
 from salm.a2s.content_lm_hier import ContentLMHier, build_hier_batch  # noqa: E402
-from train_content_lm_dedup import load_split, log  # noqa: E402
+from train_content_lm_dedup import (  # noqa: E402
+    atomic_torch_save,
+    atomic_write_json,
+    load_split,
+    log,
+)
 
 
 @torch.no_grad()
@@ -117,6 +114,9 @@ def main() -> int:
                          "change: expand_sequence already holds the last code past EOS.")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--resume-from", default="",
+                    help="resume an interrupted run from checkpoint_last.pt, restoring model, "
+                         "optimizer, OneCycle scheduler, history and RNG states")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -164,10 +164,41 @@ def main() -> int:
         anneal_strategy="cos")
 
     run_dir = project_paths.OUTPUTS_ROOT / "content_lm" / args.run_name
+    resume_path = Path(args.resume_from) if args.resume_from else None
+    if run_dir.exists() and resume_path is None:
+        raise SystemExit(f"run directory already exists; pass --resume-from: {run_dir}")
     (run_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
-    history, best_loss, t_start = [], 1e9, time.time()
+    history, best_loss, start_epoch = [], 1e9, 0
+    if resume_path is not None:
+        if not resume_path.is_file():
+            raise SystemExit(f"resume checkpoint does not exist: {resume_path}")
+        saved = torch.load(resume_path, map_location=args.device, weights_only=False)
+        expected = {
+            "num_codes": K, "max_run": args.max_run, "d_model": args.d_model,
+            "layers": args.layers, "heads": args.heads, "epochs": args.epochs,
+            "batch_size": args.batch_size, "stride": args.stride,
+        }
+        for key, value in expected.items():
+            if saved.get("resume_config", {}).get(key) != value:
+                raise SystemExit(
+                    f"resume mismatch for {key}: checkpoint="
+                    f"{saved.get('resume_config', {}).get(key)!r} requested={value!r}"
+                )
+        model.load_state_dict(saved["model"])
+        opt.load_state_dict(saved["optimizer"])
+        sched.load_state_dict(saved["scheduler"])
+        history = saved["history"]
+        rng.bit_generator.state = saved["numpy_rng_state"]
+        torch.set_rng_state(saved["torch_rng_state"].cpu())
+        if torch.cuda.is_available() and saved.get("cuda_rng_state") is not None:
+            torch.cuda.set_rng_state_all(saved["cuda_rng_state"])
+        start_epoch = int(saved["epoch"]) + 1
+        best_loss = min((float(row["val_loss"]) for row in history), default=1e9)
+        log(f"resumed {resume_path}: next epoch={start_epoch}")
+    t_start = time.time()
 
-    for epoch in range(args.epochs):
+    stopped_early = False
+    for epoch in range(start_epoch, args.epochs):
         model.train()
         order = rng.permutation(n_train)
         run_c = run_d = 0.0
@@ -206,7 +237,7 @@ def main() -> int:
         log(f"  ep {epoch:03d} train(c {m['train_code_loss']:.3f} d {m['train_dur_loss']:.3f}) "
             f"val(coarse {m['val_coarse_loss']:.3f} fine {m['val_fine_loss']:.3f} "
             f"dur {m['val_dur_loss']:.3f}) gap {m['val_scene_gap']:+.4f}")
-        (run_dir / "history.json").write_text(json.dumps(history, indent=2))
+        atomic_write_json(history, run_dir / "history.json")
 
         payload = {
             "model": model.state_dict(), "epoch": epoch, "metrics": m,
@@ -214,16 +245,30 @@ def main() -> int:
             "max_tokens": max_tokens, "d_model": args.d_model, "layers": args.layers,
             "heads": args.heads, "codes": cb["codes"], "dedup": True, "hier": True,
             "stride": args.stride,
+            "optimizer": opt.state_dict(), "scheduler": sched.state_dict(),
+            "history": history,
+            "numpy_rng_state": rng.bit_generator.state,
+            "torch_rng_state": torch.get_rng_state(),
+            "cuda_rng_state": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+            "resume_config": {
+                "num_codes": K, "max_run": args.max_run, "d_model": args.d_model,
+                "layers": args.layers, "heads": args.heads, "epochs": args.epochs,
+                "batch_size": args.batch_size, "stride": args.stride,
+            },
         }
-        torch.save(payload, run_dir / "checkpoints" / "checkpoint_last.pt")
+        atomic_torch_save(payload, run_dir / "checkpoints" / "checkpoint_last.pt")
         if m["val_loss"] < best_loss:
             best_loss = m["val_loss"]
-            torch.save(payload, run_dir / "checkpoints" / "checkpoint_best_loss.pt")
+            atomic_torch_save(payload, run_dir / "checkpoints" / "checkpoint_best_loss.pt")
         if args.save_every > 0 and (epoch + 1) % args.save_every == 0:
-            torch.save(payload, run_dir / "checkpoints" / f"checkpoint_ep{epoch}.pt")
+            atomic_torch_save(payload, run_dir / "checkpoints" / f"checkpoint_ep{epoch}.pt")
         if args.max_minutes > 0 and (time.time() - t_start) / 60 > args.max_minutes:
             log(f"  stopping: {args.max_minutes} min budget reached at epoch {epoch}")
+            stopped_early = epoch + 1 < args.epochs
             break
+    if stopped_early:
+        log("RESUMABLE PARTIAL: rerun the same launcher to continue from checkpoint_last.pt")
+        return 75
     return 0
 
 

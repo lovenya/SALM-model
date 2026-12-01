@@ -1,37 +1,11 @@
 #!/usr/bin/env python
-"""
-Train ContentLMDedup: autoregressive (code, duration) pairs over run-length-encoded content.
+"""Train an autoregressive planner over run-length (content code, duration) pairs.
 
-Step 3 of the granularity fix. The frame-level ContentLM generates per-scene, syntactically
-real speech from ambient audio alone but cannot hold a plan past ~3-5 words, and both
-alternative explanations are eliminated by measurement (438059 flat epoch ladder, 438062
-scene_gap invariant at +0.021 across seven configs). This trains over ~2x shorter sequences.
-
-===================== WHAT THIS RUN IS JUDGED ON, decided up front =====================
-`val_scene_gap` = loss(rolled ambient) - loss(true ambient), computed on the CODE head only
-so it stays comparable to the frame-level runs' +0.021 floor. Rolled rather than zeroed: a
-zeroed memory is out of distribution, so a model could score worse on it for reasons
-unrelated to using the scene, which reads as a false positive.
-
-  scene_gap >= ~+0.021   -> the shorter horizon did not cost the scene signal. Necessary,
-      not sufficient: the actual question is coherence, which only listening answers.
-  scene_gap ~ 0          -> the representation change broke the conditioning. Would be a
-      surprise (the codec is lossless) and would point at a bug, not a finding.
-
-Supporting numbers, each catching a specific way this can lie:
-  `val_code_loss` vs `val_code_unigram` -- must beat the marginal, or nothing was learned.
-  `val_dur_loss`  vs `val_dur_unigram`  -- duration is low-entropy (median 1, mean ~1.8), so
-      beating its marginal is a weak bar; failing it means the duration head is dead and the
-      expanded frames will be garbage regardless of how good the codes are.
-  `val_dur_acc`   -- exact-match duration accuracy. Directly predicts whether re-expansion
-      lands near 256 frames or has to be truncated/padded at generation time.
-  `val_pred_tokens` -- mean sampled sequence length vs the true mean. If the model emits far
-      too few tokens with long durations it is producing smeared, static content that will
-      sound worse than the frame-level model no matter what the losses say.
-========================================================================================
-
-Usage:
-  python scripts/a2s/train_content_lm_dedup.py --codebook <...>/codebook_k1024.pt --epochs 150
+Caches exact frame-to-run encoding by vocabulary size, split, and maximum run length.
+Validation records code/duration loss, duration accuracy, generated length, and a
+scene gap: rolled-ambient code loss minus matched-ambient code loss. These diagnostics
+complement listening; a positive scene gap alone does not establish coherent speech.
+Checkpoints preserve optimizer, schedule, history, and RNG state for resumption.
 """
 
 from __future__ import annotations
@@ -61,6 +35,19 @@ from salm.a2s.content_lm_dedup import (                                 # noqa: 
 
 def log(msg: str) -> None:
     print(msg, flush=True)
+
+
+def atomic_torch_save(payload: dict, path: Path) -> None:
+    """Keep the previous checkpoint valid if allocation termination interrupts a save."""
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    torch.save(payload, temporary)
+    temporary.replace(path)
+
+
+def atomic_write_json(data: object, path: Path) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(data, indent=2))
+    temporary.replace(path)
 
 
 def load_split(k: int, split: str, max_run: int) -> tuple[np.ndarray, ...]:
@@ -205,6 +192,11 @@ def main() -> int:
                          "~57%% of the planning budget spent on a wordless tail. No renderer "
                          "change: expand_sequence already holds the last code past EOS.")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--cache-only", action="store_true",
+                    help="build/reuse train+val deduplicated caches, then exit")
+    ap.add_argument("--resume-from", default="",
+                    help="resume an interrupted run from checkpoint_last.pt, restoring model, "
+                         "optimizer, OneCycle scheduler, history and RNG states")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -214,14 +206,21 @@ def main() -> int:
         return 1
     cb = torch.load(cb_path, map_location="cpu", weights_only=False)
     K = int(cb["num_codes"])
-    run_dir = project_paths.OUTPUTS_ROOT / "content_lm" / args.run_name
-    (run_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
     log(f"codebook {cb_path.name}: K={K} dim={cb['content_dim']} "
         f"(held-out cosine={cb.get('stats', {}).get('cosine', float('nan')):.4f})")
 
     log("loading + deduplicating:")
     tr = load_split(K, "train", args.max_run)
     va = load_split(K, "val", args.max_run)
+    if args.cache_only:
+        log("deduplicated caches ready; --cache-only requested, skipping training")
+        return 0
+
+    run_dir = project_paths.OUTPUTS_ROOT / "content_lm" / args.run_name
+    resume_path = Path(args.resume_from) if args.resume_from else None
+    if run_dir.exists() and resume_path is None:
+        raise SystemExit(f"run directory already exists; pass --resume-from: {run_dir}")
+    (run_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
     amb_tr, tok_tr, dur_tr, len_tr = tr
     amb_va, tok_va, dur_va, len_va = va
     if args.truncate_speech:
@@ -275,9 +274,39 @@ def main() -> int:
     best_gap, best_loss = -1e9, 1e9
     rng = np.random.default_rng(args.seed)
     step = 0
+    start_epoch = 0
+    if resume_path is not None:
+        if not resume_path.is_file():
+            raise SystemExit(f"resume checkpoint does not exist: {resume_path}")
+        saved = torch.load(resume_path, map_location=args.device, weights_only=False)
+        expected = {
+            "num_codes": K, "max_run": args.max_run, "d_model": args.d_model,
+            "layers": args.layers, "heads": args.heads, "epochs": args.epochs,
+            "batch_size": args.batch_size,
+        }
+        for key, value in expected.items():
+            if saved.get("resume_config", {}).get(key) != value:
+                raise SystemExit(
+                    f"resume mismatch for {key}: checkpoint="
+                    f"{saved.get('resume_config', {}).get(key)!r} requested={value!r}"
+                )
+        model.load_state_dict(saved["model"])
+        opt.load_state_dict(saved["optimizer"])
+        sched.load_state_dict(saved["scheduler"])
+        history = saved["history"]
+        step = int(saved["step"])
+        rng.bit_generator.state = saved["numpy_rng_state"]
+        torch.set_rng_state(saved["torch_rng_state"].cpu())
+        if torch.cuda.is_available() and saved.get("cuda_rng_state") is not None:
+            torch.cuda.set_rng_state_all(saved["cuda_rng_state"])
+        start_epoch = int(saved["epoch"]) + 1
+        best_gap = max((float(row["val_scene_gap"]) for row in history), default=-1e9)
+        best_loss = min((float(row["val_loss"]) for row in history), default=1e9)
+        log(f"resumed {resume_path}: next epoch={start_epoch}, step={step}")
     t_start = time.time()
 
-    for epoch in range(args.epochs):
+    stopped_early = False
+    for epoch in range(start_epoch, args.epochs):
         model.train()
         t0 = time.time()
         order = rng.permutation(n_train)
@@ -384,7 +413,7 @@ def main() -> int:
                if "val_pred_tokens" in m else "")
             + f"({m['epoch_minutes']:.2f}m)")
 
-        (run_dir / "history.json").write_text(json.dumps(history, indent=2))
+        atomic_write_json(history, run_dir / "history.json")
         payload = {
             "model": model.state_dict(), "epoch": epoch, "metrics": m,
             "codebook": str(cb_path), "num_codes": K, "max_run": args.max_run,
@@ -392,20 +421,31 @@ def main() -> int:
             "d_model": args.d_model, "layers": args.layers, "heads": args.heads,
             "codes": cb["codes"],          # rides along so generation needs one file
             "dedup": True, "use_plan": args.use_plan, "n_think": args.n_think,
+            "optimizer": opt.state_dict(), "scheduler": sched.state_dict(),
+            "history": history, "step": step,
+            "numpy_rng_state": rng.bit_generator.state,
+            "torch_rng_state": torch.get_rng_state(),
+            "cuda_rng_state": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+            "resume_config": {
+                "num_codes": K, "max_run": args.max_run, "d_model": args.d_model,
+                "layers": args.layers, "heads": args.heads, "epochs": args.epochs,
+                "batch_size": args.batch_size,
+            },
         }
-        torch.save(payload, run_dir / "checkpoints" / "checkpoint_last.pt")
+        atomic_torch_save(payload, run_dir / "checkpoints" / "checkpoint_last.pt")
         if m["val_scene_gap"] > best_gap:
             best_gap = m["val_scene_gap"]
-            torch.save(payload, run_dir / "checkpoints" / "checkpoint_best.pt")
+            atomic_torch_save(payload, run_dir / "checkpoints" / "checkpoint_best.pt")
         if m["val_loss"] < best_loss:
             best_loss = m["val_loss"]
-            torch.save(payload, run_dir / "checkpoints" / "checkpoint_best_loss.pt")
+            atomic_torch_save(payload, run_dir / "checkpoints" / "checkpoint_best_loss.pt")
         if args.save_every > 0 and (epoch + 1) % args.save_every == 0:
-            torch.save(payload, run_dir / "checkpoints" / f"checkpoint_ep{epoch}.pt")
+            atomic_torch_save(payload, run_dir / "checkpoints" / f"checkpoint_ep{epoch}.pt")
 
         if args.max_minutes > 0 and (time.time() - t_start) / 60.0 >= args.max_minutes:
             log(f"  stopping at ep {epoch}: hit --max-minutes={args.max_minutes:g}. "
                 "Checkpoints written; the LR schedule did NOT complete.")
+            stopped_early = epoch + 1 < args.epochs
             break
 
     log("\n" + "=" * 74)
@@ -425,6 +465,9 @@ def main() -> int:
         log(f"sampled tokens: {last['val_pred_tokens']:.1f} @ep{last['epoch']} vs true mean "
             f"{last['true_mean_tokens']:.1f}  <- far below means smeared static content")
     log("=" * 74)
+    if stopped_early:
+        log("RESUMABLE PARTIAL: rerun the same launcher to continue from checkpoint_last.pt")
+        return 75
     return 0
 
 

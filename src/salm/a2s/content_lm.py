@@ -119,9 +119,8 @@ class ContentLM(nn.Module):
         generator: torch.Generator | None = None,
     ) -> torch.Tensor:
         """
-        Autoregressively sample (B, T) codes. THE point of this whole model -- argmax here
-        would walk straight back into the mean-collapse this design exists to avoid, so
-        sampling is the default and there is deliberately no `greedy=True` convenience flag.
+        Autoregressively sample (B, T) discrete codes. top_k=1 selects the most likely
+        code at each step; otherwise temperature and top-k/top-p control sampling.
 
         No KV cache: 256 steps over a ~20M-parameter model for a handful of rows is seconds,
         and a hand-rolled cache is a silent-correctness risk for no meaningful gain here.

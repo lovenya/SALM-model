@@ -1,12 +1,7 @@
-"""
-Architecture registry: name -> (frozen encoder, trainable conditioner).
+"""Build frozen encoders and trainable conditioners from checkpoint architecture names.
 
-The point of this indirection is that adding a rung to the ladder means adding an entry
-here, not editing the training loop. `train_ldm.py` reads `arch: <name>` from config and
-asks for components; it never imports a specific conditioner.
-
-Naming: <direction>_<generator>_<encoder>_<conditioner>, e.g. s2a_audioldm_whisper_xformer.
-That keeps run directories self-describing, since runs are grouped as runs/<arch>/<run>/.
+Names follow <direction>_<generator>_<encoder>_<conditioner>, for example
+s2a_audioldm_whisper_xformer. Registry functions are also used when restoring weights.
 """
 
 from __future__ import annotations
@@ -16,8 +11,13 @@ from typing import Callable
 
 import torch
 
-from salm.conditioners import AttnPoolMLP, MeanPoolLinear, QueryPoolMapper
-from salm.conditioners import CLAP_EMBED_DIM, XFormerConditioner
+from salm.conditioners import (
+    CLAP_EMBED_DIM,
+    AttnPoolMLP,
+    MeanPoolLinear,
+    QueryPoolMapper,
+    XFormerConditioner,
+)
 
 
 @dataclass
@@ -69,20 +69,10 @@ def _build_precomputed_encoder(cfg: dict, device: torch.device):
     return PrecomputedSequenceEncoder(dim, source=cfg.get("cond_features_dir", "disk"))
 
 
-def _build_qwen_encoder(cfg: dict, device: torch.device):
-    raise NotImplementedError(
-        "Qwen2.5-Omni encoder (ladder rung L4) is not wired yet. Weights are local at "
-        "configs.paths.QWEN25_OMNI_3B_PATH; mirror the Audio-Omni pattern in "
-        "code/Audio-Omni/audio_omni/models/conditioners.py (thinker hidden states at "
-        "layer_idx=-2 + zero-init linear), and watch the float/bfloat16 bias dtype bug."
-    )
-
-
 ENCODERS: dict[str, Callable] = {
     "whisper": _build_whisper_encoder,      # S2A: speech in
     "clap": _build_clap_encoder,            # A2S: ambience in, encoded in the loop
     "clapseq": _build_precomputed_encoder,  # A2S: the same features, read from cache
-    "qwen_omni": _build_qwen_encoder,
 }
 
 
@@ -145,16 +135,7 @@ LADDER = ["mean_linear", "attn_mlp", "xformer", "qformer"]
 
 
 def parse_encoder(arch: str) -> str:
-    """
-    Encoder name only, for models that have no conditioner in the CONDITIONERS registry.
-
-    T0 (`s2a_t0_whisper_regress`, trained by salm.train_regress) predicts the target latent
-    directly, so it has a LatentRegressor rather than a conditioner that writes into AudioLDM's
-    512-d slot. It still needs the same frozen encoder, so it needs the encoder half of
-    `parse_arch` without the conditioner half. Registering a fake conditioner entry to satisfy
-    the stricter parser would let `build()` construct a nonsense model for this arch name, which
-    is worse than a second small function.
-    """
+    """Parse the encoder alone, including latent-regression names without a conditioner."""
     encoder = next((p for p in arch.split("_") if p in ENCODERS), None)
     if encoder is None:
         raise ValueError(

@@ -1,27 +1,9 @@
 #!/usr/bin/env python
-"""
-Fit ContentCodebook(s) over the training split's real CTC-probe content frames.
+"""Fit k-means codebooks over frozen CTC features from training speech.
 
-This is step 1 of the discrete-content plan and it is a GATE, not a deliverable. See
-src/salm/a2s/content_codebook.py for why discrete content is the answer to the mean-collapse
-that killed regression (2026-08-31) and both end-to-end runs (jobs 434308, 434417).
-
-WHAT IT DOES
-  1. Runs the frozen CTC probe over every training speech file -> (256, 512) content frames.
-  2. Subsamples frames to a memory-safe pool and fits k-means codebooks at several K in one
-     pass -- K is chosen from the measured reconstruction cost, not picked as a round number.
-  3. Reports, per K: relative L2 reconstruction error, cosine similarity, dead codes, and
-     usage perplexity (the effective number of codes actually used).
-
-WHAT IT DOES NOT DO
-  It does not tell you whether quantization preserves INTELLIGIBILITY. Cosine similarity of
-  0.95 could still destroy phoneme identity, and this project has been burned repeatedly by a
-  metric moving while the audio did not. That question is answered by generating with
-  `--content-source oracle_quantized` through the proven content_concat_v4 renderer and
-  scoring the audio -- which is what the accompanying sbatch does after this script.
-
-Usage:
-  python scripts/a2s/build_content_codebook.py --split train --codes 256 512 1024 2048
+Collects a bounded frame pool, fits each requested vocabulary size, and reports
+reconstruction error, cosine similarity, usage perplexity, and dead codes. Validate
+intelligibility separately by rendering quantized oracle features before training planners.
 """
 
 from __future__ import annotations
@@ -39,7 +21,7 @@ sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "src"))
 
 from configs import paths as project_paths                        # noqa: E402
-from salm.a2s.content_codebook import ContentCodebook, fit_codebook  # noqa: E402
+from salm.a2s.content_codebook import fit_codebook  # noqa: E402
 from salm.a2s.ctc_probe import SimpleCTCASR                       # noqa: E402
 from salm.data.frontend import (                                  # noqa: E402
     AUDIOLDM_CLIP_SECONDS,

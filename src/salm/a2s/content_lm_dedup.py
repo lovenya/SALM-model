@@ -255,10 +255,9 @@ class ContentLMDedup(nn.Module):
         filled, or max_tokens is reached. Returns ragged python lists -- rows genuinely differ
         in length, and padding them here would only force the caller to undo it.
 
-        Sampling, never argmax: argmax walks straight back into the conditional mean that the
-        discrete formulation exists to escape. `dur_temperature` defaults to `temperature`;
-        it is separable because duration is a far lower-entropy variable than code identity
-        and may want sharper sampling.
+        top_k=1 selects greedy codes and durations. Otherwise, temperature and top-k/top-p
+        filtering control categorical sampling. `dur_temperature` defaults to `temperature`
+        and can be set separately for the duration head.
 
         CLASSIFIER-FREE GUIDANCE (`cfg_scale` > 1). Measured on job 442814, cross-seed
         agreement on a fixed ambient clip collapses after roughly the fourth word: 0.20, 0.20,

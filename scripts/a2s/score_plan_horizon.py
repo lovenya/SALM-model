@@ -48,7 +48,6 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-import numpy as np
 import soundfile as sf
 
 REPO_ROOT = Path(__file__).resolve().parents[2]

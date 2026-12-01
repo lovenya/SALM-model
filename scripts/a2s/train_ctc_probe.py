@@ -1,26 +1,15 @@
-"""
-Train the frozen CTC content-loss head used by O-F (`train_ldm.py`'s `lambda_ctc` term).
+"""Train the transcript-supervised CTC encoder used by A2S content models.
 
-WHY THIS IS ITS OWN TRAINING PASS. O-F needs a scorer that can tell "these mel frames spell
-these words" -- but no off-the-shelf ASR model's input matches AudioLDM's mel frontend (16
-kHz, 64 bins; most pretrained CTC/ASR models use 80 bins or raw waveform), so a mismatched
-model would score content unreliably. This trains `salm.a2s.ctc_probe.SimpleCTCASR` directly
-against `MelExtractor(norm_mode="none")` -- exactly what the VAE encodes/decodes -- on real
-(target speech, transcript) pairs. Once trained, its checkpoint is loaded FROZEN inside
-train_ldm.py; nothing here runs during diffusion training.
-
-Single-GPU by design: this model is 2.4M params against 17.6k rows, nowhere near needing DDP,
-and keeping it single-process avoids sampler/all-reduce complexity for a component that only
-has to be "good enough to provide a real content gradient", not state-of-the-art ASR.
-
-Usage:
-    python scripts/a2s/train_ctc_probe.py --run-name ctc_probe_v1
+Uses the same mono 16 kHz, 64-bin mel frontend as the AudioLDM pipeline. The selected
+encoder is frozen for renderer training and codebook construction. Seed and RNG
+states are recorded for reproducible fresh training and checkpoint resumption.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import random
 import sys
 import time
 from pathlib import Path
@@ -122,10 +111,18 @@ def main() -> int:
     ap.add_argument("--num-workers", type=int, default=8)
     ap.add_argument("--eval-every-epochs", type=int, default=2)
     ap.add_argument("--save-every-epochs", type=int, default=10)
+    ap.add_argument("--seed", type=int, default=1337)
     ap.add_argument("--resume-from", default="")
     ap.add_argument("--max-train-minutes", type=float, default=0.0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
+
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+    train_generator = torch.Generator(device="cpu").manual_seed(args.seed)
 
     run_dir = Path(args.runs_root) / args.run_name
     ckpt_dir = run_dir / "checkpoints"
@@ -139,6 +136,7 @@ def main() -> int:
     train_loader = DataLoader(
         train_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers,
         collate_fn=collate, pin_memory=True, drop_last=True, persistent_workers=args.num_workers > 0,
+        generator=train_generator,
     )
     val_loader = DataLoader(
         val_ds, batch_size=args.batch_size, shuffle=False, num_workers=max(2, args.num_workers // 2),
@@ -178,6 +176,12 @@ def main() -> int:
     if args.resume_from:
         ckpt_path = Path(args.resume_from)
         payload = torch.load(ckpt_path, map_location=device, weights_only=False)
+        checkpoint_seed = payload.get("args", {}).get("seed")
+        if checkpoint_seed != args.seed:
+            raise SystemExit(
+                f"checkpoint seed {checkpoint_seed!r} does not match requested seed "
+                f"{args.seed}; refusing to mix CTC lineages"
+            )
         model.load_state_dict(payload["model"])
         if "optimizer" in payload:
             optimizer.load_state_dict(payload["optimizer"])
@@ -185,13 +189,46 @@ def main() -> int:
             global_step = payload["step"]
         start_epoch = payload["epoch"] + 1
         best_wer = payload.get("best_wer", float("inf"))
+        rng_state = payload.get("rng_state")
+        if rng_state is not None:
+            random.setstate(rng_state["python"])
+            np.random.set_state(rng_state["numpy"])
+            torch.random.set_rng_state(rng_state["torch_cpu"].cpu())
+            if torch.cuda.is_available() and rng_state.get("torch_cuda") is not None:
+                torch.cuda.set_rng_state_all([state.cpu() for state in rng_state["torch_cuda"]])
+            train_generator.set_state(rng_state["train_loader"].cpu())
         log(f"resumed from {ckpt_path}: epoch={payload['epoch']} step={global_step}")
+
+    metadata_path = run_dir / "run_metadata.json"
+    metadata = {
+        "run_name": args.run_name,
+        "seed": args.seed,
+        "python": sys.version.split()[0],
+        "torch": torch.__version__,
+        "device": str(device),
+    }
+    if metadata_path.exists():
+        existing = json.loads(metadata_path.read_text())
+        if existing.get("seed") != args.seed:
+            raise SystemExit(
+                f"existing run metadata seed {existing.get('seed')!r} does not match "
+                f"requested seed {args.seed}"
+            )
+    else:
+        metadata_path.write_text(json.dumps(metadata, indent=2) + "\n")
 
     def save(epoch: int, tag: str, wer: float | None = None) -> None:
         payload = {
             "epoch": epoch, "step": global_step, "model": model.state_dict(),
             "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(),
             "best_wer": best_wer, "args": vars(args),
+            "rng_state": {
+                "python": random.getstate(),
+                "numpy": np.random.get_state(),
+                "torch_cpu": torch.random.get_rng_state(),
+                "torch_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                "train_loader": train_generator.get_state(),
+            },
         }
         torch.save(payload, ckpt_dir / f"checkpoint_{tag}.pt")
 
