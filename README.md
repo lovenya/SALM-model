@@ -1,138 +1,92 @@
-# SALM-model
+# SpeechAudio LM
 
-Training code for **SpeechAudio LM** — a generative model for bidirectional mapping
-between environmental audio and speech.
+Training and generation code for contextual generation between environmental audio
+and speech. Given an acoustic scene, generate something plausibly said there (A2S);
+given an utterance, generate a plausible surrounding soundscape (S2A).
 
-Given an audio scene (rain, traffic, a crackling fire), generate a plausible spoken
-utterance that fits it; and given an utterance, generate the ambient scene it would
-plausibly occur in:
+| Repository | Contents |
+| --- | --- |
+| **SALM-model** (here) | Learned models, preprocessing, training, generation, and model controls |
+| [SpeechAudioLM](https://github.com/lovenya/SpeechAudioLM) | Dataset preparation, cascaded baselines, objective metrics, and G-Eval |
+| [Demo website](https://lovenya.github.io/speechaudiolm-paper/) | Examples, comparisons, results, and model explanations |
 
-| Ambient audio | Plausible speech |
-|---|---|
-| Loud vehicle passing | *"Hey, you almost hit me! Slow down!"* |
-| Crackling fire | *"Let's sit closer — it's getting cold."* |
-| City traffic | *"We'll never make it on time at this rate."* |
+## Models
 
-This is harder than text-to-speech or audio captioning: it requires reasoning jointly
-about acoustic context and spoken content, and the mapping is one-to-many and
-inherently creative.
+**S2A:** frozen Whisper encoder → Transformer conditioner → AudioLDM diffusion
+model → VAE decoder/vocoder. The conditioner predicts a normalized global CLAP-space
+vector. Training combines diffusion noise prediction with target-audio cosine alignment.
+The encoder, VAE, and vocoder stay frozen; the conditioner and U-Net learn.
 
-## Approach
+**A2S:** frozen CLAP scene features → flat or hierarchical content planner →
+codebook lookup and duration expansion → frame-aligned content projection →
+AudioLDM speech renderer. The two planners share a frozen renderer and CTC-derived
+codebook. The hierarchical planner generates a coarse prefix before the fine sequence.
+A global scene condition also enters the renderer.
 
-The current model targets the **speech → audio (S2A)** direction and is built on
-[AudioLDM](https://arxiv.org/abs/2301.12503).
+A2S training is staged: transcript-supervised CTC features train the renderer and
+supply quantized planner targets. Inference takes ambient audio without a supplied
+transcript or an external ASR/LLM/TTS cascade. The two directions have separately
+trained weights.
 
-The design rests on one property of AudioLDM: it does not condition on a text token
-sequence. It conditions its U-Net on a **single global CLAP embedding**, and it is
-*trained* on CLAP **audio** embeddings with CLAP **text** embeddings swapped in at
-inference — CLAP's shared audio/text space is what makes that substitution work.
+Research alternatives remain available, including global-only conditioning, content
+attention, continuous predictors, retrieval controls, text-content bridges, and latent
+regression. Their presence does not imply that they are selected model defaults.
 
-Because the conditioning slot is one vector in a shared multimodal space, it can be
-aimed at from any input modality. So a small trainable **mapper** learns to predict that
-vector from frozen speech-encoder features, and the pretrained AudioLDM turns it into
-audio:
+## Getting started
 
-```
-speech waveform
-      │  front-end: mono, 16 kHz, fixed-length
-      ▼
-[frozen speech encoder]        Whisper-large-v3 encoder
-      │                        (encoder only — no decoding, no transcript)
-      ▼  frame-level hidden states
-[trainable mapper]             attention pooling + MLP → 512-d, L2-normalized
-      ▼
-[AudioLDM U-Net]  ◄─ noisy latent, timestep
-      ▼
-[mel VAE decoder] → mel → [HiFi-GAN] → ambient audio
-```
+Read [REPRODUCING.md](REPRODUCING.md) for selected checkpoints, exact split counts,
+training stages, generation examples, and release limitations. The source is available;
+a complete clean-clone reproduction still requires separately distributed data and weights.
 
-Frozen: speech encoder, mel VAE, vocoder. Trainable: mapper + U-Net.
+Use `uv` with an explicit compatible environment. The reviewed Python 3.12 training
+requirements are in `requirements/`; `scripts/setup_env.sh` creates a new environment
+from the hash-pinned lock and refuses to overwrite an existing one. Its default module
+stack targets Rorqual; other machines need a compatible native stack.
 
-Deliberately, no transcript is produced anywhere in the model. Routing through text is
-what a cascaded ASR→LLM→generator baseline does; keeping this path end-to-end is what
-makes the comparison meaningful.
+Runtime paths are configured in [configs/paths.py](configs/paths.py). Override
+`SALM_RUNTIME_ROOT`, `SALM_DATASET_ROOT`, `SALM_MANIFEST_ROOT`, and
+`SALM_MODEL_OUTPUTS_ROOT` to use another workspace. Pretrained asset overrides and
+exact upstream revisions are documented in the reproduction guide.
 
-**Objective.** AudioLDM's own training recipe, unchanged: ε-prediction MSE in the VAE
-latent space, with classifier-free guidance trained by dropping the condition on a
-fraction of steps.
-
-## Data
-
-Trained on TTAS, a paired environmental-audio / speech dataset, with direction-specific
-train/val/test splits. Because each direction is filtered independently on its own
-quality scores, the S2A and A2S manifests are not the same set of pairs.
-
-Dataset preparation and evaluation live in a separate repository; this repo consumes the
-finished manifests and contains model training only.
-
-## Layout
-
-```
-configs/           path registry, environment map, run configs
-src/salm/
-  data/            manifest reading, audio front-end, dataset
-  encoders/        frozen conditioning encoders (swappable)
-  mapper.py        the trainable mapper
-  train_ldm.py     training (AudioLDM diffusion objective)
-  generate.py      sampling / inference
-scripts/
-  setup_env.sh              environment creation
-  check_audioldm_stack.py   pre-training validation gate
-  precompute_latents.py     one-time VAE latent extraction
-  resource_monitor.py       job resource sampling
-submission_scripts/         Slurm job scripts
-```
-
-## Usage
-
-Create the environment (needs internet — run on a login node):
+For an already prepared environment, run from this checkout:
 
 ```bash
-bash scripts/setup_env.sh
+export SALM_TRAIN_ENV=/absolute/path/to/salm-train-audioldm-env
+export PYTHONPATH="$PWD/src:$PWD${PYTHONPATH:+:$PYTHONPATH}"
+uv run --offline --no-project --python "$SALM_TRAIN_ENV/bin/python" python -m salm.generate \
+    --direction s2a --checkpoint /path/to/s2a.pt \
+    --split test --num-samples 8 --out-dir /path/to/new-output
 ```
 
-Validate the generative stack before training anything. This checks that weights load
-offline, that mel extraction round-trips correctly through the vocoder and VAE, and that
-sampling produces audible audio — it also selects the mel normalization variant
-empirically:
+Neural inference and preprocessing require a suitable compute allocation. Model
+assets are read locally; the examples assume they have already been acquired.
+
+## Source map
+
+| Path | Purpose |
+| --- | --- |
+| `src/salm/data/` | Manifests, waveform frontend, latent datasets |
+| `src/salm/encoders/`, `conditioners.py`, `architectures/` | Frozen encoders and trainable conditioning |
+| `src/salm/a2s/` | CTC features, codebooks, planners, content injection, and research alternatives |
+| `src/salm/train_ldm.py`, `generate.py` | Diffusion training and generation |
+| `scripts/precompute_*.py`, `scripts/a2s/` | Cache construction, planner training, diagnostics |
+| `configs/base/`, `arch/`, `exp/` | Layered training configurations |
+| `tests/` | CLI, runtime-path, lossless-codec, and speech-boundary regression checks |
+
+Audio, learned weights, caches, generated outputs, cluster launchers, private research
+notes, and conversation exports are kept outside the public source tree. Website
+publishing is maintained separately from the model code.
+
+## Lightweight checks
+
+These checks require no model weights or neural inference:
 
 ```bash
-python scripts/check_audioldm_stack.py --out-dir <dir> --device cuda
+uv run --offline --no-project --python "$SALM_TRAIN_ENV/bin/python" python -m unittest discover \
+    -s tests -p 'test_inference_options.py'
+uv run --offline --no-project --python "$SALM_TRAIN_ENV/bin/python" python -m unittest discover \
+    -s tests -p 'test_runtime_paths.py'
 ```
 
-Precompute VAE latents for the targets (once per split), then train:
-
-```bash
-python scripts/precompute_latents.py --direction s2a --split train
-torchrun --nproc_per_node=4 -m salm.train_ldm --config configs/s2a_rung3.yaml
-```
-
-Generate. `--mode s2a` uses a trained checkpoint; `--mode rung0` conditions on the
-reference caption instead, giving an upper bound on what the generator can do with a
-perfect description; `--mode rung1` feeds a CLAP audio embedding of the speech straight
-into the frozen model, as a control:
-
-```bash
-python -m salm.generate --mode s2a --checkpoint <ckpt.pt> \
-    --split val --num-samples 16 --out-dir <dir> --copy-reference
-```
-
-On a cluster, the whole chain runs as one job:
-
-```bash
-sbatch submission_scripts/run_tamia_s2a_rung3_one_node.sbatch
-```
-
-## Status
-
-Research in progress, both directions implemented.
-
-**S2A** (speech to ambient audio): training path implemented, runs completed.
-
-**A2S** (ambient scene to speech): generates scene-appropriate speech from a 10.24 s ambient
-recording alone. The rendering stage is settled — given the right content it articulates
-clean, intelligible speech. The open problem is content planning: coherence holds for the
-first few words and then drifts, because the ambient scene constrains the topic and opening
-of an utterance but not its later words.
-
-Internal design notes, data details, decisions, and open questions are in `CONTEXT.md`.
+The codec and speech-boundary checks also run with `pytest` in an environment that
+provides it. They verify exact duration expansion and preservation of speech boundaries.

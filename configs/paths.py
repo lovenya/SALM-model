@@ -1,132 +1,72 @@
-"""
-Path registry for SALM-model.
+"""Runtime paths for training and generation.
 
-This repo is clean-room: we do NOT import code from the SpeechAudioLM repo.
-We DO read its data (manifests + audio/speech files) by absolute path, since
-that repo is where dataset cleaning/filtering/splitting already happened.
-
-Keep this file dumb: plain path constants + short comments. No logic,
-no argparse, no env-var magic. Training/eval scripts import from here.
+Defaults retain the Rorqual workspace. Override SALM_* paths before starting a process
+on another machine. Manifests belong to SpeechAudioLM; this repo only reads them.
 """
 
+import os
 from pathlib import Path
 
-# ---------------------------------------------------------------------------
-# External repos / roots (read-only from this repo's point of view)
-# ---------------------------------------------------------------------------
-
-# The data-prep + eval repo. We only ever READ manifests/paths from here.
-SPEECHAUDIOLM_REPO_ROOT = Path("/scratch/l/lovenya/SpeechAudioLM")
-
-# Where the actual TTAS audio/*.wav and speech/*.wav files live. All
-# `audio_file` / `speech_file` values in the manifests are relative to this.
-TTAS_DATASET_ROOT = Path(
-    "/scratch/l/lovenya/salm_migration_clean/datasets/ttas/extracted"
-)
-
-# ---------------------------------------------------------------------------
-# Manifests (final, model-training inputs)
-#
-# clean_v2 = G-Eval audio v6 filtered manifests. IMPORTANT: a2s and s2a were
-# filtered INDEPENDENTLY per direction, so they are NOT the same set of
-# (audio, speech) pairs -- a row can pass the audio->speech direction's score
-# threshold and fail the speech->audio direction's (or vice versa). See
-# CONTEXT.md "Data" section for the audited overlap numbers.
-# ---------------------------------------------------------------------------
-
-_MANIFEST_ROOT = SPEECHAUDIOLM_REPO_ROOT / "data" / "manifests" / "clean_v2"
-
-A2S_MANIFESTS = {
-    "train": _MANIFEST_ROOT / "a2s" / "ttas_train.jsonl",
-    "val": _MANIFEST_ROOT / "a2s" / "ttas_val.jsonl",
-    "test": _MANIFEST_ROOT / "a2s" / "ttas_test.jsonl",
-}
-
-S2A_MANIFESTS = {
-    "train": _MANIFEST_ROOT / "s2a" / "ttas_train.jsonl",
-    "val": _MANIFEST_ROOT / "s2a" / "ttas_val.jsonl",
-    "test": _MANIFEST_ROOT / "s2a" / "ttas_test.jsonl",
-}
-
-# ---------------------------------------------------------------------------
-# Model assets (all local; compute nodes have no internet)
-# ---------------------------------------------------------------------------
-
-# HuggingFace cache root. Must be exported as HF_HOME before loading anything,
-# or transformers/diffusers will try to reach the network and fail on a
-# compute node.
-HF_HOME = Path("/scratch/l/lovenya/salm_migration_clean/models/hf_cache")
-
-# AudioLDM-S full v2: mel VAE + U-Net + CLAP text tower + HiFi-GAN vocoder.
-# The "-s-" (small, ~180M U-Net) variant is deliberate: with 15k training pairs
-# and a short wall-clock budget, the large variant costs more per step without a
-# guaranteed quality win. Swapping to `cvssp/audioldm-l-full` is a one-line change.
-AUDIOLDM_MODEL_ID = "cvssp/audioldm-s-full-v2"
-
-# CLAP audio tower. Must be the NON-fusion ("unfused") variant: AudioLDM was
-# trained against non-fusion HTSAT-base CLAP, and the locally cached
-# 630k-audioset-FUSION-best.pt has a different architecture and embedding space.
-# Using the fusion checkpoint would silently break the premise that we are aiming
-# at the conditioning space the U-Net already understands.
-CLAP_MODEL_ID = "laion/clap-htsat-unfused"
-
-# Frozen speech encoders.
-WHISPER_LARGE_V3_PATH = Path(
-    "/scratch/l/lovenya/salm_migration_clean/models/cascaded/asr/whisper-large-v3"
-)
-QWEN25_OMNI_3B_PATH = Path(
-    "/scratch/l/lovenya/salm_migration_clean/models/qwen2.5-omni-3b"
-)
-# Reference implementation of the frozen-MLLM conditioning pattern we mirror
-# (thinker hidden states at layer_idx=-2 + zero-init linear adapter).
-AUDIO_OMNI_CODE_ROOT = Path(
-    "/scratch/l/lovenya/salm_migration_clean/code/Audio-Omni"
-)
-
-# ---------------------------------------------------------------------------
-# This repo's own roots
-# ---------------------------------------------------------------------------
-
+_RUNTIME_ROOT = Path(os.environ.get(
+    "SALM_RUNTIME_ROOT", "/scratch/lovenya/salm_migration_clean"
+))
 SALM_MODEL_REPO_ROOT = Path(__file__).resolve().parents[1]
+TTAS_DATASET_ROOT = Path(os.environ.get(
+    "SALM_DATASET_ROOT", str(_RUNTIME_ROOT / "datasets/ttas/extracted")
+))
+_MANIFEST_ROOT = Path(os.environ.get(
+    "SALM_MANIFEST_ROOT", str(_RUNTIME_ROOT / "manifests/clean_v2")
+))
+A2S_MANIFESTS = {
+    split: _MANIFEST_ROOT / "a2s" / f"ttas_{split}.jsonl"
+    for split in ("train", "val", "test")
+}
+S2A_MANIFESTS = {
+    split: _MANIFEST_ROOT / "s2a" / f"ttas_{split}.jsonl"
+    for split in ("train", "val", "test")
+}
 
-# Heavy artifacts live outside git, in a root dedicated to THIS repo.
-# Deliberately not nested under salm_migration_clean: that tree belongs to the
-# SpeechAudioLM repo (its datasets, metric caches, venvs), and mixing our training
-# outputs into it makes both harder to reason about and to clean up.
-OUTPUTS_ROOT = Path("/scratch/l/lovenya/salm_model_outputs")
+# Local snapshots avoid network access and do not require Hub refs/main metadata.
+HF_HOME = Path(os.environ.get("SALM_HF_HOME", str(_RUNTIME_ROOT / "models/hf_cache")))
+AUDIOLDM_PUBLIC_ID = "cvssp/audioldm-s-full-v2"
+AUDIOLDM_REVISION = "feeb3d14203495a4b6ac0893cbdedb2159b4819c"
+AUDIOLDM_MODEL_PATH = Path(os.environ.get(
+    "SALM_AUDIOLDM_PATH", str(
+        HF_HOME / "hub/models--cvssp--audioldm-s-full-v2/snapshots" / AUDIOLDM_REVISION
+    )
+))
+AUDIOLDM_MODEL_ID = str(AUDIOLDM_MODEL_PATH)
 
-# Precomputed VAE latents for the ambient targets, so mel extraction and VAE
-# encoding happen once instead of every epoch.
+# AudioLDM's conditioning space uses unfused CLAP; fusion weights are incompatible.
+CLAP_PUBLIC_ID = "laion/clap-htsat-unfused"
+CLAP_REVISION = "8fa0f1c6d0433df6e97c127f64b2a1d6c0dcda8a"
+CLAP_MODEL_PATH = Path(os.environ.get(
+    "SALM_CLAP_PATH", str(
+        HF_HOME / "hub/models--laion--clap-htsat-unfused/snapshots" / CLAP_REVISION
+    )
+))
+CLAP_MODEL_ID = str(CLAP_MODEL_PATH)
+WHISPER_LARGE_V3_PATH = Path(os.environ.get(
+    "SALM_WHISPER_PATH", str(_RUNTIME_ROOT / "models/cascaded/asr/whisper-large-v3")
+))
+
+# Optional research backends; the selected AudioLDM pipeline does not load them.
+QWEN25_OMNI_3B_PATH = _RUNTIME_ROOT / "models/qwen2.5-omni-3b"
+QWEN3_OMNI_30B_INSTRUCT_PATH = _RUNTIME_ROOT / "models/qwen3-omni-30b-a3b-instruct"
+AUDIO_OMNI_CODE_ROOT = _RUNTIME_ROOT / "code/Audio-Omni"
+
+# Keep learned weights, caches, and generated media outside the source checkout.
+OUTPUTS_ROOT = Path(os.environ.get("SALM_MODEL_OUTPUTS_ROOT", "/scratch/lovenya/salm_model_outputs"))
 FEATURES_ROOT = OUTPUTS_ROOT / "features"
-# CLAP audio embeddings of the target clips. These are the regression target for the
-# in-loop val cosine metric, which exists because the diffusion loss is flat and
-# therefore useless as a progress signal.
 FEATURES_CLAP_ROOT = OUTPUTS_ROOT / "features_clap"
-
-# One directory per run, grouped by architecture: runs/<arch>/<run_name>/
 RUNS_ROOT = OUTPUTS_ROOT / "runs"
-# Slurm's own %x-%j.out files, so nothing this repo produces lands in
-# salm_migration_clean.
-SLURM_LOGS_ROOT = OUTPUTS_ROOT / "logs" / "slurm"
+SLURM_LOGS_ROOT = OUTPUTS_ROOT / "logs/slurm"
+_LEGACY_RUNS_ROOT = _RUNTIME_ROOT / "salm_model"
+TRAIN_VENV = Path(os.environ.get(
+    "SALM_TRAIN_ENV", str(_RUNTIME_ROOT / ".venvs/salm-model/salm-train-audioldm-py312")
+))
 
 
 def run_dir(arch: str, run_name: str) -> Path:
-    """Canonical run directory. Everything for one run lives under here."""
+    """Canonical run directory, including checkpoints and metadata."""
     return RUNS_ROOT / arch / run_name
-
-
-# ---------------------------------------------------------------------------
-# Legacy roots (pre-2026-08-06). Kept only so old artifacts remain findable;
-# do not write here.
-# ---------------------------------------------------------------------------
-
-_LEGACY_RUNS_ROOT = Path("/scratch/l/lovenya/salm_migration_clean/salm_model")
-
-# ---------------------------------------------------------------------------
-# Training environment (see configs/runtime_environments.json)
-# ---------------------------------------------------------------------------
-
-TRAIN_VENV = Path(
-    "/scratch/l/lovenya/salm_migration_clean/.venvs/salm-model"
-    "/.venv-salm-train-audioldm-py312"
-)

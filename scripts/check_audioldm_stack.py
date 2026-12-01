@@ -34,8 +34,10 @@ import soundfile as sf
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
+from configs import paths as project_paths  # noqa: E402
 from salm.data.frontend import (  # noqa: E402
     AUDIOLDM_SR,
     AUDIOLDM_CLIP_SECONDS,
@@ -44,7 +46,7 @@ from salm.data.frontend import (  # noqa: E402
     load_waveform_mono_16k,
 )
 
-AUDIOLDM_MODEL_ID = "cvssp/audioldm-s-full-v2"
+AUDIOLDM_MODEL_ID = project_paths.AUDIOLDM_MODEL_ID
 
 
 def log(msg: str) -> None:
@@ -135,12 +137,8 @@ def main() -> int:
     # ------------------------------------------------------- pick a real clip
     audio_path = args.audio_file
     if audio_path is None:
-        manifest = Path(
-            "/scratch/l/lovenya/SpeechAudioLM/data/manifests/clean_v2/s2a/ttas_val.jsonl"
-        )
-        dataset_root = Path(
-            "/scratch/l/lovenya/salm_migration_clean/datasets/ttas/extracted"
-        )
+        manifest = project_paths.S2A_MANIFESTS["val"]
+        dataset_root = project_paths.TTAS_DATASET_ROOT
         with manifest.open() as f:
             row = json.loads(f.readline())
         audio_path = str(dataset_root / row["audio_file"])

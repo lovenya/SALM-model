@@ -1,0 +1,112 @@
+{
+  "schema_version": 1,
+  "inventory_date": "2026-12-01",
+  "status": "Locally inventoried reference assets; public acquisition locations pending.",
+  "verification": "File-content SHA-256 and manifest row counts; no checkpoint deserialization or model execution.",
+  "path_basis": {
+    "learned_weights": "SALM_MODEL_OUTPUTS_ROOT",
+    "manifests": "SALM_MANIFEST_ROOT"
+  },
+  "learned_weights": {
+    "ctc": {
+      "path": "ctc_probe/ctc_probe_v1/checkpoints/checkpoint_best.pt",
+      "bytes": 28730813,
+      "stored_epoch": 47,
+      "seed": 1337,
+      "sha256": "e89d6307674ef730a0da9096cffeb5e28f9953da960f7d0b7c510f6ebd087c41",
+      "download_url": null
+    },
+    "renderer": {
+      "path": "runs/a2s_audioldm_clapseq_xformer/content_concat_v4_rorqual/checkpoints/checkpoint_ep199.pt",
+      "bytes": 434125697,
+      "stored_epoch": 199,
+      "sha256": "0b75aa4c8c40ace10d896054d5152ceb9801e22cb096c6632127302d119af718",
+      "download_url": null
+    },
+    "codebook": {
+      "path": "content_codebook/codebook_k2048.pt",
+      "bytes": 4196314,
+      "codes": 2048,
+      "seed": 0,
+      "sha256": "c26f1bca1040de99d53dcf27b7546aee0c2a7d632e9896de36590ad050c2b629",
+      "download_url": null
+    },
+    "flat": {
+      "path": "content_lm/dedup_k2048_rorqual/checkpoints/checkpoint_best_loss.pt",
+      "bytes": 342119305,
+      "stored_epoch": 10,
+      "sha256": "d2c78f51d0610460270be3931ca88f023f798aa2c4d1c7384a9590d7cbebe1f8",
+      "download_url": null
+    },
+    "hierarchical": {
+      "path": "content_lm/hier_k2048_s12_rorqual/checkpoints/checkpoint_best_loss.pt",
+      "bytes": 342209673,
+      "stored_epoch": 11,
+      "stride": 12,
+      "sha256": "f562a8d142d78ae30631de48504060c7ce5e92b1f1ec325b77110fb1f37e4dd0",
+      "download_url": null
+    },
+    "s2a": {
+      "path": "runs/s2a_audioldm_whisper_xformer/long100_L2_o2_rorqual_b64_2gpu/checkpoints/checkpoint_last.pt",
+      "bytes": 2608759479,
+      "stored_epoch": 69,
+      "sha256": "7aaf6066122571c48917e3d5de4774a14a60ed43efd07d50c14fe444803c9c21",
+      "download_url": null
+    }
+  },
+  "manifests": {
+    "a2s/train": {
+      "path": "a2s/ttas_train.jsonl",
+      "rows": 17596,
+      "sha256": "4660fa2dfcdc3ec4878b4b71fb848a73d868364da18d74ace2282173c92d5368"
+    },
+    "a2s/val": {
+      "path": "a2s/ttas_val.jsonl",
+      "rows": 2206,
+      "sha256": "2381bdcd2a6fb4e461ab26fe1a33afd35bc9cad0252013f675598133534d4b97"
+    },
+    "a2s/test": {
+      "path": "a2s/ttas_test.jsonl",
+      "rows": 2197,
+      "sha256": "6e5cf82ed24be36648e340ebf217a2fba4370bb3a0da4ad86054316043628d91"
+    },
+    "s2a/train": {
+      "path": "s2a/ttas_train.jsonl",
+      "rows": 15033,
+      "sha256": "0d6d6ecd00d6b00146416efc24f98c9aa6d51c6f9f64b23fa00cb921df725c0a"
+    },
+    "s2a/val": {
+      "path": "s2a/ttas_val.jsonl",
+      "rows": 1887,
+      "sha256": "1bd11acc1c5fc15de7d9c8cbfb7b22827f4bd16b7c3aab3a6b7d0113218657a1"
+    },
+    "s2a/test": {
+      "path": "s2a/ttas_test.jsonl",
+      "rows": 1878,
+      "sha256": "437cfb8fb69d6b23d56ec1706a7e3e85d3dde902497abda63720967c94bcd68c"
+    }
+  },
+  "pretrained_revisions": {
+    "cvssp/audioldm-s-full-v2": "feeb3d14203495a4b6ac0893cbdedb2159b4819c",
+    "laion/clap-htsat-unfused": "8fa0f1c6d0433df6e97c127f64b2a1d6c0dcda8a",
+    "openai/whisper-large-v3": "06f233fe06e710322aca913c1bc4249a0d71fce1"
+  },
+  "training_lock": {
+    "path": "requirements/salm-train-audioldm-py312.txt",
+    "sha256": "2eb54a023e2a42a2e09b337851fbce34466b170e20354b83fa4fa5e2a83f1399",
+    "python": "3.12.4",
+    "modules": [
+      "StdEnv/2023",
+      "gcc/12.3",
+      "cuda/12.6",
+      "python/3.12.4",
+      "scipy-stack/2026a"
+    ]
+  },
+  "compatibility": [
+    "Keep the CTC encoder, codebook, renderer and planners in one lineage.",
+    "Planners embed the selected codebook; regenerated codebooks can permute token IDs.",
+    "Stored checkpoint epochs are zero-based; selected S2A epoch69 means 70 completed epochs.",
+    "This inventory does not establish a clean-clone reproduction or public data/weight availability."
+  ]
+}

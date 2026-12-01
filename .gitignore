@@ -52,3 +52,8 @@ wandb/
 !/tests/test_inference_options.py
 !/tests/test_content_dedup.py
 !/tests/test_a2s_speech_extent.py
+!/tests/test_runtime_paths.py
+!/tests/test_generation_exports.py
+build/
+dist/
+*.egg-info/

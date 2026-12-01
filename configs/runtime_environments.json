@@ -1,39 +1,45 @@
 {
-  "_comment": "Workload -> environment map for SALM-model. Mirrors the SpeechAudioLM convention: one env per dependency stack, named <purpose>-<backbone>-<python>. Envs live on scratch to keep multi-GB torch installs off the home quota.",
+  "_comment": "Workload -> environment map for SALM-model. Environments are recreated with uv on destination scratch; source-cluster virtual environments are never copied.",
   "environments": {
     "salm-train-audioldm": {
-      "path": "/scratch/l/lovenya/salm_migration_clean/.venvs/salm-model/.venv-salm-train-audioldm-py312",
+      "cluster": "rorqual",
+      "path": "/scratch/lovenya/salm_migration_clean/.venvs/salm-model/salm-train-audioldm-py312",
       "python": "3.12.4",
       "modules": [
         "StdEnv/2023",
-        "gcc",
+        "gcc/12.3",
         "cuda/12.6",
         "python/3.12.4",
-        "scipy-stack"
+        "scipy-stack/2026a"
       ],
       "setup_script": "scripts/setup_env.sh",
-      "purpose": "AudioLDM S2A training, precompute, and generation",
-      "key_packages": [
-        "torch",
-        "torchaudio",
-        "diffusers",
-        "transformers",
-        "accelerate",
-        "soundfile",
-        "librosa"
-      ]
+      "requirements_input": "requirements/salm-train-audioldm.in",
+      "compiled_lock": "requirements/salm-train-audioldm-py312.txt",
+      "compiled_lock_sha256": "2eb54a023e2a42a2e09b337851fbce34466b170e20354b83fa4fa5e2a83f1399",
+      "purpose": "SALM AudioLDM A2S/S2A gates, caches, training, planners, and generation",
+      "key_packages": {
+        "torch": "2.13.0+cu130",
+        "torchaudio": "2.11.0+cu130",
+        "diffusers": "0.39.0",
+        "transformers": "5.14.1",
+        "accelerate": "1.14.0",
+        "soundfile": "0.14.0",
+        "librosa": "0.11.0",
+        "numpy": "2.4.6"
+      },
+      "model_revisions": {
+        "cvssp/audioldm-s-full-v2": "feeb3d14203495a4b6ac0893cbdedb2159b4819c",
+        "laion/clap-htsat-unfused": "8fa0f1c6d0433df6e97c127f64b2a1d6c0dcda8a",
+        "openai/whisper-large-v3": "06f233fe06e710322aca913c1bc4249a0d71fce1"
+      },
+      "verified": {
+        "uv_pip_check": "pass",
+        "login_imports": "pass",
+        "gpu_smoke": "pass: Rorqual allocation 21103714, H100, exact-revision offline AudioLDM/CLAP/Whisper stack and two-row A2S/S2A caches"
+      }
     }
   },
   "external_environments": {
-    "_comment": "Owned by the SpeechAudioLM repo. Reused read-only for metrics after training runs; do not rebuild from here.",
-    "eval-audioldm-fad-is": {
-      "path": "/scratch/l/lovenya/salm_migration_clean/.venvs/metrics/.venv-eval-audioldm-eval",
-      "purpose": "FAD + Inception Score over generated audio directories",
-      "runtime_home": "/scratch/l/lovenya/salm_migration_clean/cache/metrics/runtime_home"
-    },
-    "eval-metrics-shared": {
-      "path": "/home/l/lovenya/.venvs/speechaudiolm/.venv-eval-metrics-shared-py312",
-      "purpose": "shared metric stack (asr_wer, dwer, utmos, dnsmos, clapsim, ...)"
-    }
+    "_comment": "SpeechAudioLM evaluation environments are deliberately out of scope for this repository and migration."
   }
 }

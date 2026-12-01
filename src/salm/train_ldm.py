@@ -1,16 +1,9 @@
-"""
-Rung 3: AudioLDM's training recipe applied to S2A (speech -> ambient audio).
+"""Train conditional AudioLDM models for S2A and A2S.
 
-This is AudioLDM's own objective, unchanged: epsilon-prediction MSE in the VAE latent
-space, with classifier-free guidance trained by dropping the condition on a fraction of
-steps. The only substitution is WHERE the conditioning vector comes from -- instead of a
-CLAP text embedding, a trainable conditioner produces it from frozen speech-encoder features.
-
-Frozen: speech encoder, mel VAE, HiFi-GAN vocoder.
-Trainable: conditioner + U-Net.
-
-Run with torchrun for DDP across the node's 4 H100s:
-    torchrun --nproc_per_node=4 -m salm.train_ldm --config configs/s2a_rung3.yaml
+Frozen encoders provide source features; a trainable conditioner supplies AudioLDM's
+global condition. Optional A2S content channels carry frame-level speech features.
+The objective combines diffusion noise MSE with configured auxiliary losses.
+Layered YAML configs and key=value overrides select the experiment. Use torchrun for DDP.
 """
 
 from __future__ import annotations
@@ -85,6 +78,10 @@ class TrainConfig:
 
     # optimization
     batch_size: int = 16          # per GPU
+    # Number of microbatches per optimizer update. Default 1 preserves every historical run.
+    # A single-GPU reproduction of a four-rank run can keep the same per-device microbatch
+    # while setting this to 4, preserving the global effective batch and optimizer-step curve.
+    grad_accum_steps: int = 1
     num_workers: int = 6
     epochs: int = 20
     lr_conditioner: float = 1e-4
@@ -1011,7 +1008,23 @@ def main() -> int:
         )
     optimizer = torch.optim.AdamW(param_groups, weight_decay=cfg.weight_decay)
 
-    steps_per_epoch = len(train_loader)
+    if cfg.grad_accum_steps < 1:
+        raise SystemExit(f"grad_accum_steps must be >= 1, got {cfg.grad_accum_steps}")
+    microbatches_per_epoch = len(train_loader)
+    steps_per_epoch = microbatches_per_epoch // cfg.grad_accum_steps
+    if steps_per_epoch < 1:
+        raise SystemExit(
+            f"only {microbatches_per_epoch} microbatches but grad_accum_steps="
+            f"{cfg.grad_accum_steps}; no optimizer step is possible"
+        )
+    used_microbatches = steps_per_epoch * cfg.grad_accum_steps
+    dropped_microbatches = microbatches_per_epoch - used_microbatches
+    effective_batch = cfg.batch_size * world_size * cfg.grad_accum_steps
+    log(
+        f"microbatches/epoch={microbatches_per_epoch} grad_accum={cfg.grad_accum_steps} "
+        f"optimizer_steps/epoch={steps_per_epoch} effective_batch={effective_batch} "
+        f"dropped_tail_microbatches={dropped_microbatches}"
+    )
     if cfg.lr_total_steps > 0:
         total_steps = cfg.lr_total_steps
         log(f"LR curve length FIXED at {total_steps} steps "
@@ -1091,6 +1104,10 @@ def main() -> int:
         if train:
             cond = conditioner_module.apply_cfg_dropout(cond, cfg.cfg_dropout_prob)
 
+        # Only the A2S sequence-head path populates this optional teacher target.
+        # Keep it defined for shared S2A/plain-A2S validation diagnostics too.
+        true_content = None
+
         # AudioLDM conditions via class_labels (a single global vector); Rank 2
         # (use_content_xattn) ADDS a genuine sequence channel through a new cross-attention
         # branch (see salm.a2s.content_adapter) without touching this pooled pathway at all
@@ -1126,7 +1143,6 @@ def main() -> int:
             from salm.a2s.content_concat import concat_content
             from salm.data.frontend import AUDIOLDM_CLIP_SECONDS, load_waveform_mono_16k
 
-            true_content = None
             if sequence_head is not None:
                 # END-TO-END: the content sequence comes from the CONDITIONER's own pre-pool
                 # features -- the same forward pass that produced the pooled `cond` above --
@@ -1789,7 +1805,13 @@ def main() -> int:
         ctc_running, ctc_seen = 0.0, 0   # true epoch mean, unlike train_align's last-batch snapshot
         t_epoch = time.time()
 
-        for batch in train_loader:
+        optimizer.zero_grad(set_to_none=True)
+        for microbatch_idx, batch in enumerate(train_loader):
+            # Use only complete accumulation windows. For the one-GPU v4 reproduction this
+            # consumes 272 x 64 = 17,408 examples, exactly matching 68 four-rank updates of
+            # 4 x 64 in the historical DDP run, rather than applying a short final update.
+            if microbatch_idx >= used_microbatches:
+                break
             with torch.autocast("cuda", dtype=amp_dtype, enabled=amp_dtype != torch.float32):
                 if lam_align > 0.0 and "clap_target" in batch:
                     # Compute the condition ONCE and share it. The alignment term must see the
@@ -1888,17 +1910,20 @@ def main() -> int:
                     loss = diffusion_loss(batch, train=True)
                     last_align, last_dm = None, loss.item()
 
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
+            running += loss.item()
+            seen += 1
+            (loss / cfg.grad_accum_steps).backward()
+
+            if (microbatch_idx + 1) % cfg.grad_accum_steps != 0:
+                continue
 
             trainable = [p for g in param_groups for p in g["params"]]
             torch.nn.utils.clip_grad_norm_(trainable, cfg.grad_clip)
 
             optimizer.step()
             scheduler.step()
+            optimizer.zero_grad(set_to_none=True)
 
-            running += loss.item()
-            seen += 1
             global_step += 1
 
             if global_step % cfg.log_every == 0:

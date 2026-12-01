@@ -1,57 +1,53 @@
 #!/bin/bash
 # Create the SALM-model training environment.
 #
-# Run this on a LOGIN NODE (needs internet). Compute nodes have none.
+# Run this on a Rorqual LOGIN NODE (needs internet). Compute jobs remain offline.
 #
-# Naming follows the existing project convention -- purpose, backbone, python version:
-#   .venv-salm-train-audioldm-py312
-# and lives on scratch next to the other project envs so a multi-GB torch install does
-# not eat the home quota.
+# The environment and uv cache live on scratch so multi-GB CUDA packages do not
+# consume home quota. This script is deliberately non-destructive: an existing
+# environment is never removed or silently re-synced.
 #
 # Usage:
-#   bash scripts/setup_env.sh            # create (fails if it already exists)
-#   RECREATE=1 bash scripts/setup_env.sh # delete and rebuild
+#   bash scripts/setup_env.sh            # create and exact-sync from the reviewed lock
 
 set -euo pipefail
 
-ENV_ROOT="/scratch/l/lovenya/salm_migration_clean/.venvs/salm-model"
-ENV_NAME=".venv-salm-train-audioldm-py312"
-ENV_PATH="${ENV_ROOT}/${ENV_NAME}"
+REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+RUNTIME_ROOT="${SALM_RUNTIME_ROOT:-/scratch/lovenya/salm_migration_clean}"
+ENV_PATH="${SALM_TRAIN_ENV:-${RUNTIME_ROOT}/.venvs/salm-model/salm-train-audioldm-py312}"
+ENV_ROOT="$(dirname -- "${ENV_PATH}")"
+LOCK="${REPO}/requirements/salm-train-audioldm-py312.txt"
 
-export UV_CACHE_DIR="/scratch/l/lovenya/salm_migration_clean/cache/uv"
+export UV_CACHE_DIR="${UV_CACHE_DIR:-${RUNTIME_ROOT}/cache/uv}"
 # Keep model weights on scratch, not in home.
-export HF_HOME="/scratch/l/lovenya/salm_migration_clean/models/hf_cache"
+export HF_HOME="${SALM_HF_HOME:-${RUNTIME_ROOT}/models/hf_cache}"
 
 echo "=== modules ==="
-module load StdEnv/2023 gcc cuda/12.6 python/3.12.4 scipy-stack
-python --version
-
-if [[ -d "${ENV_PATH}" ]]; then
-    if [[ "${RECREATE:-0}" == "1" ]]; then
-        echo "=== removing existing env ${ENV_PATH} ==="
-        rm -rf "${ENV_PATH}"
-    else
-        echo "ERROR: ${ENV_PATH} already exists. Use RECREATE=1 to rebuild." >&2
-        exit 1
-    fi
+if [[ "${SALM_SKIP_MODULES:-0}" != 1 ]]; then
+    module --force purge
+    module load StdEnv/2023 gcc/12.3 cuda/12.6 python/3.12.4 scipy-stack/2026a
 fi
+# Else the caller supplies a compatible Python/CUDA stack for the reviewed lock.
+TRAIN_PYTHON="$(uv python find 3.12 --no-python-downloads)"
+
+[[ -f "${LOCK}" ]] || { echo "ERROR: reviewed lock is missing: ${LOCK}" >&2; exit 1; }
+[[ ! -e "${ENV_PATH}" ]] || {
+    echo "ERROR: ${ENV_PATH} already exists; refusing to alter it." >&2
+    echo "Use uv pip check --python ${ENV_PATH}/bin/python for read-only validation." >&2
+    exit 1
+}
 
 mkdir -p "${ENV_ROOT}"
 
 echo "=== creating ${ENV_PATH} ==="
-uv venv --python "$(which python)" "${ENV_PATH}"
+uv venv --python "${TRAIN_PYTHON}" "${ENV_PATH}"
 
-# shellcheck disable=SC1091
-source "${ENV_PATH}/bin/activate"
-
-echo "=== installing packages ==="
-uv pip install \
-    torch torchaudio \
-    diffusers transformers accelerate \
-    soundfile librosa numpy pyyaml
+echo "=== exact sync from reviewed hash-pinned lock ==="
+uv pip sync --require-hashes --python "${ENV_PATH}/bin/python" "${LOCK}"
+uv pip check --python "${ENV_PATH}/bin/python"
 
 echo "=== verification ==="
-python - <<'PY'
+uv run --offline --no-project --python "${ENV_PATH}/bin/python" python - <<'PY'
 import torch, diffusers, transformers, soundfile, librosa, numpy
 print("torch       ", torch.__version__)
 print("torchaudio  ", __import__("torchaudio").__version__)
@@ -69,5 +65,5 @@ PY
 echo
 echo "=== done ==="
 echo "Activate with:"
-echo "  module load StdEnv/2023 gcc cuda/12.6 python/3.12.4 scipy-stack"
+echo "  module load StdEnv/2023 gcc/12.3 cuda/12.6 python/3.12.4 scipy-stack/2026a"
 echo "  source ${ENV_PATH}/bin/activate"
