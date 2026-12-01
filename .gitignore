@@ -57,3 +57,17 @@ wandb/
 build/
 dist/
 *.egg-info/
+
+# Local alternative-model investigations and fixed-run review/recovery tools.
+/scripts/a2s/audit_midasheng_native.py
+/scripts/a2s/midasheng_assets.py
+/scripts/a2s/run_midasheng_gate.py
+/scripts/a2s/train_midasheng_mapping.py
+/scripts/a2s/build_review_page.py
+/scripts/a2s/export_ab_presentation.py
+/scripts/a2s/prepare_renderer_stress.py
+/scripts/a2s/run_pretrained_planner_review.py
+/scripts/a2s/run_scene_planning_probe.py
+/scripts/a2s/prepare_dual_geval_plan.py
+/scripts/a2s/recover_geval_output_from_ledger.py
+/scripts/a2s/verify_geval_resume_worker.py
