@@ -28,3 +28,27 @@ wandb/
 /submission_scripts/
 /docs/
 /legacy/
+/CLAUDE.md
+/CONTEXT.md
+/slurm.out
+/slurm-*.out
+
+# Agent instructions, conversation exports, and presentation sources stay local.
+/AGENTS.md
+/codex/
+/*CODEX*THREAD*.txt
+/paper_companion/
+/paper_website/
+/scripts/session/
+/scripts/website/
+/scripts/build_paper_website.py
+/scripts/plot_presentation_figures.py
+/scripts/build_user_survey_bundle.py
+/scripts/build_full_user_survey_archive.py
+
+# Keep regression checks for the released data/CLI contracts in the public tree.
+!/tests/
+/tests/*
+!/tests/test_inference_options.py
+!/tests/test_content_dedup.py
+!/tests/test_a2s_speech_extent.py
