@@ -6,6 +6,7 @@ curve still looked plausible, so it is asserted directly rather than assumed.
 """
 
 import sys
+import unittest
 from pathlib import Path
 
 import numpy as np
@@ -202,3 +203,15 @@ def test_merge_and_max_run_compose():
     assert dur.max() <= 8
     assert dur.sum() == len(codes)
     assert set(tok.tolist()) == {0}
+
+
+def load_tests(loader, suite, pattern):
+    return unittest.TestSuite(
+        unittest.FunctionTestCase(function)
+        for name, function in sorted(globals().items())
+        if name.startswith("test_") and callable(function)
+    )
+
+
+if __name__ == "__main__":
+    unittest.main()

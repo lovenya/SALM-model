@@ -58,6 +58,12 @@ def main() -> int:
     )
     ap.add_argument("--split", choices=["val", "test"], default="val")
     ap.add_argument("--start-index", type=int, default=0)
+    ap.add_argument("--indices-json", type=Path, default=None,
+                    help="Explicit manifest row indices, overriding start/count")
+    ap.add_argument("--planner-provenance", choices=["audio", "diagnostic"], default="audio")
+    ap.add_argument("--copy-input", action="store_true")
+    ap.add_argument("--require-full-text", action="store_true",
+                    help="Reject supplied plans exceeding the bridge tokenizer limit")
     ap.add_argument("--num-samples", type=int, default=16)
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--steps", type=int, default=100)
@@ -81,6 +87,12 @@ def main() -> int:
     rows_all = load_manifest("a2s", args.split)
     stop = min(len(rows_all), args.start_index + args.num_samples)
     indices = list(range(args.start_index, stop))
+    if args.indices_json is not None:
+        indices = json.loads(args.indices_json.read_text())
+        if (not isinstance(indices, list) or len(indices) < 2
+                or any(type(i) is not int or i < 0 or i >= len(rows_all) for i in indices)
+                or len(set(indices)) != len(indices)):
+            raise SystemExit("indices JSON needs distinct valid integer manifest indices")
     rows = [rows_all[i] for i in indices]
     if len(rows) < 2:
         raise SystemExit("need at least two rows for a paired shuffled-text control")
@@ -173,6 +185,12 @@ def main() -> int:
             supplied_texts = [str(planner_by_id[row.sample_id].get(field, "")).strip() for row in batch_rows]
             if any(not text for text in supplied_texts):
                 raise SystemExit(f"planner manifest has an empty {field!r} value")
+            if args.require_full_text:
+                lengths = [len(ids) for ids in text_tokenizer(
+                    supplied_texts, truncation=False, padding=False
+                )["input_ids"]]
+                if max(lengths) > int(bridge_payload["max_text_tokens"]):
+                    raise SystemExit(f"supplied plan exceeds bridge token limit: {lengths}")
             encoded = text_tokenizer(
                 supplied_texts, padding="max_length", truncation=True,
                 max_length=int(bridge_payload["max_text_tokens"]), return_tensors="pt",
@@ -232,6 +250,12 @@ def main() -> int:
             path = args.out_dir / "audio" / f"{row.sample_id}.wav"
             ref = args.out_dir / "audio" / f"{row.sample_id}__reference.wav"
             sf.write(path, audio, AUDIOLDM_SR)
+            input_copy = None
+            if args.copy_input:
+                import shutil
+                input_path = args.out_dir / "audio" / f"{row.sample_id}__input.wav"
+                shutil.copyfile(row.audio_path, input_path)
+                input_copy = str(input_path)
             sf.write(
                 ref,
                 load_waveform_mono_16k(
@@ -250,20 +274,27 @@ def main() -> int:
                 "speech_text": supplied,
                 "supplied_text": supplied,
                 "paired_target_text": row.speech_text,
+                "input_audio_copy": input_copy,
+                "planner_provenance": args.planner_provenance,
                 "text_source_sample_id": (
                     row.sample_id if args.lane == "planner_text" else
-                    None if args.lane == "planner_shuffled" else
+                    planner_by_id[row.sample_id].get("shuffled_source_sample_id")
+                    if args.lane == "planner_shuffled" else
                     rows_all[si].sample_id
                 ),
                 "conditioning_source": (
+                    "supplied_diagnostic_text" if args.lane.startswith("planner_")
+                    and args.planner_provenance == "diagnostic" else
                     "raw_audio_planner" if args.lane == "planner_text" else
                     "shuffled_raw_audio_planner" if args.lane == "planner_shuffled" else
                     args.lane
                 ),
-                "oracle_conditioning": args.lane in {"oracle_text", "shuffled_text", "oracle_codes"},
-                "planner_was_audio_conditioned": args.lane.startswith("planner_"),
+                "oracle_conditioning": args.lane in {"oracle_text", "shuffled_text", "oracle_codes"}
+                    or args.planner_provenance == "diagnostic",
+                "planner_was_audio_conditioned": args.lane.startswith("planner_")
+                    and args.planner_provenance == "audio",
                 "target_row_index": ti,
-                "text_source_row_index": si,
+                "text_source_row_index": None if args.lane == "planner_shuffled" else si,
                 "num_distinct_codes": int(np.unique(sampled).size),
                 "generated_rms": float(np.sqrt(np.mean(np.square(audio)))),
                 "ambient_read": False,
@@ -280,14 +311,20 @@ def main() -> int:
         "bridge_epoch": bridge_payload.get("epoch"),
         "renderer_checkpoint": str(args.renderer_checkpoint),
         "renderer_epoch": renderer_payload.get("epoch"),
+        "batch_size": args.batch_size,
         "temperature": args.temperature,
         "top_k": args.top_k,
         "greedy": args.greedy,
         "seed": args.seed,
         "ambient_read": False,
-        "planner_was_audio_conditioned": args.lane.startswith("planner_"),
+        "planner_was_audio_conditioned": args.lane.startswith("planner_")
+            and args.planner_provenance == "audio",
+        "planner_provenance": args.planner_provenance,
+        "indices_json": str(args.indices_json) if args.indices_json else None,
         "planner_manifest": str(args.planner_manifest) if args.planner_manifest else None,
         "elapsed_seconds": time.time() - started,
+        "peak_allocated_bytes": torch.cuda.max_memory_allocated() if args.device.startswith("cuda") else None,
+        "peak_reserved_bytes": torch.cuda.max_memory_reserved() if args.device.startswith("cuda") else None,
     }
     (args.out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     return 0

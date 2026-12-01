@@ -86,7 +86,12 @@ uv run --offline --no-project --python "$SALM_TRAIN_ENV/bin/python" python -m un
     -s tests -p 'test_inference_options.py'
 uv run --offline --no-project --python "$SALM_TRAIN_ENV/bin/python" python -m unittest discover \
     -s tests -p 'test_runtime_paths.py'
+uv run --offline --no-project --python "$SALM_TRAIN_ENV/bin/python" python -m unittest discover \
+    -s tests -p 'test_content_dedup.py'
+uv run --offline --no-project --python "$SALM_TRAIN_ENV/bin/python" python -m unittest discover \
+    -s tests -p 'test_a2s_speech_extent.py'
+uv run --offline --no-project --python "$SALM_TRAIN_ENV/bin/python" python -m unittest discover \
+    -s tests -p 'test_generation_exports.py'
 ```
 
-The codec and speech-boundary checks also run with `pytest` in an environment that
-provides it. They verify exact duration expansion and preservation of speech boundaries.
+The array checks verify exact duration expansion and preservation of speech boundaries.

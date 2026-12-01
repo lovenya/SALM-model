@@ -1,5 +1,6 @@
 """Tests for run-length truncation at the speech boundary. Pure numpy, no I/O, no model."""
 import sys
+import unittest
 from pathlib import Path
 
 import numpy as np
@@ -60,13 +61,13 @@ def test_truncation_actually_shortens_on_realistic_input():
     assert all(d2[i, :n2[i]].sum() == 104 for i in range(n_clips)), "budget not honoured"
 
 
+def load_tests(loader, suite, pattern):
+    return unittest.TestSuite(
+        unittest.FunctionTestCase(function)
+        for name, function in sorted(globals().items())
+        if name.startswith("test_") and callable(function)
+    )
+
+
 if __name__ == "__main__":
-    fns = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
-    bad = 0
-    for name, fn in fns:
-        try:
-            fn(); print(f"  PASS  {name}")
-        except AssertionError as e:
-            bad += 1; print(f"  FAIL  {name}: {e}")
-    print(f"\n{len(fns)-bad}/{len(fns)} passed")
-    raise SystemExit(1 if bad else 0)
+    unittest.main()

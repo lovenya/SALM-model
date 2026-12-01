@@ -159,7 +159,8 @@ def main() -> int:
     log(
         '  uv run --offline --no-project --python "$SALM_PYTHON" python evaluate.py '
         f'--model {args.model} --stage {args.stage} --direction {direction} '
-        f'--manifest "{manifest_path}" --metrics {metrics} --dry-run'
+        f'--evaluated-run-id RUN_ID --manifest "{manifest_path}" '
+        f'--metrics {metrics} --dry-run'
     )
     log("Use --dry-run first to check metric requirements and manifest resolution.")
     return 0
